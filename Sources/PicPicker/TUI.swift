@@ -48,6 +48,8 @@ struct PreviewResult: Codable {
     let totalFound: Int
     let analyzed: Int
     let skipped: Int
+    /// 识别出的人像分组数量（不可用时为 0）。
+    var people: Int? = nil
     let manualExcluded: Int
     let deadWhite: Int
     let deadBlack: Int
@@ -83,6 +85,10 @@ struct PreviewMetric: Codable {
     let isHighISO: Bool
     let isUtility: Bool
     let isDocument: Bool
+    /// 新版文档识别给出的文字覆盖比例（macOS 26+，否则为 nil）。
+    var documentTextArea: Double? = nil
+    /// 镜片污渍置信度（macOS 26+，否则为 nil）。
+    var smudgeConfidence: Double? = nil
     let isDeadWhite: Bool
     let isDeadBlack: Bool
     let whiteClippedFraction: Double
@@ -91,6 +97,10 @@ struct PreviewMetric: Codable {
     let redReasons: [String]
     let isYellowFlagged: Bool
     let yellowReasons: [String]
+    /// 人像分组编号（检测到人脸时才有）。
+    var personID: Int? = nil
+    /// 这张照片里识别到的人脸数量。
+    var faceCount: Int? = nil
     let eyesClosedScore: Double?
     let horizonAngle: Double?
     let isBlurry: Bool
@@ -191,34 +201,7 @@ enum Renderer {
         let metrics = snapshot.records
             .filter { $0.isAnalyzed }
             .map { record in
-                PreviewMetric(
-                    path: record.sortKey,
-                    iso: record.iso,
-                    captureDate: record.captureDate.map(Self.isoFormatter.string(from:)),
-                    sequenceNumber: record.sequenceNumber,
-                    camera: record.camera,
-                    lens: record.lens,
-                    isRaw: record.isRaw,
-                    isHighISO: record.isHighISOJPG,
-                    isUtility: record.isUtility,
-                    isDocument: record.isDocument,
-                    isDeadWhite: record.isDeadWhite,
-                    isDeadBlack: record.isDeadBlack,
-                    whiteClippedFraction: (record.whiteClippedFraction * 10000).rounded() / 10000,
-                    blackClippedFraction: (record.blackClippedFraction * 10000).rounded() / 10000,
-                    isRedFlagged: record.isExcludedFromPicking,
-                    redReasons: record.redReasons,
-                    isYellowFlagged: record.hasYellowFlag,
-                    yellowReasons: record.yellowReasons,
-                    eyesClosedScore: record.eyesClosedScore.map { ($0 * 1000).rounded() / 1000 },
-                    horizonAngle: record.horizonAngle,
-                    isBlurry: record.isBlurry,
-                    focus: (record.sharpness * 1000).rounded() / 1000,
-                    focusRaw: (record.sharpnessRaw * 100).rounded() / 100,
-                    lumaStd: (record.luminanceStd * 1000).rounded() / 1000,
-                    aesthetics: record.aesthetics.map { ($0 * 1000).rounded() / 1000 },
-                    exposure: (record.exposure * 1000).rounded() / 1000
-                )
+                Self.previewMetric(record)
             }
 
         return PreviewResult(
@@ -227,6 +210,7 @@ enum Renderer {
             totalFound: snapshot.summary.totalFound,
             analyzed: snapshot.summary.analyzed,
             skipped: snapshot.summary.skipped,
+            people: snapshot.summary.people > 0 ? snapshot.summary.people : nil,
             manualExcluded: snapshot.records.filter(\.isUserExcluded).count,
             deadWhite: snapshot.summary.deadWhite,
             deadBlack: snapshot.summary.deadBlack,
@@ -241,6 +225,56 @@ enum Renderer {
         )
     }
 
+    /// 单张照片的机器可读指标。参数很多，单独拆开写，避免整段表达式类型检查超时。
+    private static func previewMetric(_ record: ImageRecord) -> PreviewMetric {
+        // 先算好需要取整/转换的字段，初始化列表里只放简单表达式。
+        let captureDate: String? = record.captureDate.map { isoFormatter.string(from: $0) }
+        let whiteClipped: Double = (record.whiteClippedFraction * 10000).rounded() / 10000
+        let blackClipped: Double = (record.blackClippedFraction * 10000).rounded() / 10000
+        let eyeRatio: Double? = record.eyesClosedScore.map { ($0 * 1000).rounded() / 1000 }
+        let faceCount: Int? = (record.personFaceCount ?? record.faceCount) > 0
+            ? (record.personFaceCount ?? record.faceCount)
+            : nil
+        let focus: Double = (record.sharpness * 1000).rounded() / 1000
+        let focusRaw: Double = (record.sharpnessRaw * 100).rounded() / 100
+        let lumaStd: Double = (record.luminanceStd * 1000).rounded() / 1000
+        let aesthetics: Double? = record.aesthetics.map { ($0 * 1000).rounded() / 1000 }
+        let exposure: Double = (record.exposure * 1000).rounded() / 1000
+
+        return PreviewMetric(
+            path: record.sortKey,
+            iso: record.iso,
+            captureDate: captureDate,
+            sequenceNumber: record.sequenceNumber,
+            camera: record.camera,
+            lens: record.lens,
+            isRaw: record.isRaw,
+            isHighISO: record.isHighISOJPG,
+            isUtility: record.isUtility,
+            isDocument: record.isDocument,
+            documentTextArea: record.documentTextArea,
+            smudgeConfidence: record.smudgeConfidence,
+            isDeadWhite: record.isDeadWhite,
+            isDeadBlack: record.isDeadBlack,
+            whiteClippedFraction: whiteClipped,
+            blackClippedFraction: blackClipped,
+            isRedFlagged: record.isExcludedFromPicking,
+            redReasons: record.redReasons,
+            isYellowFlagged: record.hasYellowFlag,
+            yellowReasons: record.yellowReasons,
+            personID: record.personID,
+            faceCount: faceCount,
+            eyesClosedScore: eyeRatio,
+            horizonAngle: record.horizonAngle,
+            isBlurry: record.isBlurry,
+            focus: focus,
+            focusRaw: focusRaw,
+            lumaStd: lumaStd,
+            aesthetics: aesthetics,
+            exposure: exposure
+        )
+    }
+
     private static let isoFormatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
@@ -252,9 +286,9 @@ enum Renderer {
             let result = analysisPreview(snapshot)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
-            if let data = try? encoder.encode(result) {
-                FileHandle.standardOutput.write(data)
-                FileHandle.standardOutput.write(Data("\n".utf8))
+            if let data = try? encoder.encode(result),
+               let text = String(data: data, encoding: .utf8) {
+                writeStdout(text + "\n")
             }
             return
         }
@@ -277,6 +311,11 @@ enum Renderer {
         }
         if snapshot.summary.skipped > 0 {
             Terminal.write("\(Ansi.yellow)跳过 \(snapshot.summary.skipped) 张无法读取的文件\(Ansi.reset)\n")
+        }
+        if snapshot.summary.people > 0 {
+            Terminal.write(
+                "\(Ansi.dim)人像分组：\(snapshot.summary.people) 类（详情页显示「人像 #n」）\(Ansi.reset)\n"
+            )
         }
 
         if snapshot.groups.isEmpty {
@@ -863,7 +902,13 @@ enum GroupListScreen {
                 width: width
             ))
         case .reviewing, .finished, .applying, .failed:
-            return resultsScreen(snapshot: snapshot, selected: selected, scroll: scroll, width: width, height: height)
+            return resultsScreen(
+                snapshot: snapshot,
+                selected: selected,
+                scroll: scroll,
+                width: width,
+                height: height
+            )
         }
     }
 
@@ -872,7 +917,8 @@ enum GroupListScreen {
         selected rawSelection: Int,
         scroll: Int,
         width: Int,
-        height: Int
+        height: Int,
+        peopleSlow: Bool? = nil
     ) -> Screen {
         let selected = snapshot.groups.isEmpty ? 0 : min(rawSelection, snapshot.groups.count - 1)
         var body: [String] = []
@@ -888,6 +934,11 @@ enum GroupListScreen {
         )
         if summary.skipped > 0 {
             body.append("  \(Ansi.yellow)\(summary.skipped) 张无法读取，已跳过\(Ansi.reset)")
+        }
+        if peopleSlow ?? snapshot.peopleSlow {
+            body.append(
+                "  \(Ansi.dim)人像分组占用额外时间，急用可加 --no-people 走轻量模式\(Ansi.reset)"
+            )
         }
         if summary.isoFlagged > 0 || summary.blurry > 0 {
             body.append(
@@ -1051,6 +1102,15 @@ enum GroupListScreen {
         }
         if record.isDocument {
             parts.append("文档/截图")
+        }
+        if let person = record.personID {
+            parts.append("人像 #\(person)")
+        }
+        if let textArea = record.documentTextArea, textArea > 0 {
+            parts.append("文字 \(String(format: "%.1f%%", textArea * 100))")
+        }
+        if let smudge = record.smudgeConfidence {
+            parts.append("污渍 \(String(format: "%.2f", smudge))")
         }
         if let angle = record.horizonAngle {
             parts.append("地平 \(String(format: "%.0f°", angle))")

@@ -6,7 +6,14 @@ enum ImageScanner {
         "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw"
     ]
 
-    static func scan(folder: URL) throws -> [URL] {
+    /// 视频不进选片流水线，但可以用 `--video` 做逐帧分析（挑封面帧、看帧率）。
+    static let videoExtensions: Set<String> = ["mov", "mp4", "m4v"]
+
+    static var allExtensions: Set<String> {
+        supportedExtensions.union(videoExtensions)
+    }
+
+    static func scan(folder: URL, includingVideos: Bool = false) throws -> [URL] {
         let keys: [URLResourceKey] = [.isRegularFileKey, .isHiddenKey, .isDirectoryKey, .isSymbolicLinkKey]
         guard let enumerator = FileManager.default.enumerator(
             at: folder,
@@ -27,7 +34,8 @@ enum ImageScanner {
             }
 
             let ext = url.pathExtension.lowercased()
-            guard supportedExtensions.contains(ext) else { continue }
+            let allowed = includingVideos ? allExtensions : supportedExtensions
+            guard allowed.contains(ext) else { continue }
             guard values.isRegularFile == true, values.isHidden != true else { continue }
             result.append(url)
         }

@@ -94,7 +94,11 @@ enum Terminal {
     }
 
     static func write(_ text: String) {
-        FileHandle.standardOutput.write(Data(text.utf8))
+        guard stdoutIsIsolated else {
+            FileHandle.standardOutput.write(Data(text.utf8))
+            return
+        }
+        writeStdout(text)
     }
 
     static func clear() {

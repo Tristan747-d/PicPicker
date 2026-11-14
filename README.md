@@ -107,6 +107,9 @@ picpicker --folder ~/Pictures/2026-11-11 --vlm http://127.0.0.1:8080 --vlm-model
   - **RAW**：渲染到 255 只是色调曲线到头，不代表没有数据。对被裁切区域再用 `CIRAWFilter` 分别按 −3 EV / +3 EV 解码一次；如果该区域仍然是一片平坦（亮度标准差 < 3），才判死白/死黑，否则视为“可拉回”照常参与选片。只对裁切面积 > 3% 的 RAW 做这次额外解码，每张约多 1 秒。
   - 小面积的高光（灯光、反光、水面）和死黑（夜景暗部）不会误伤。
 - 文档/截图红标：Vision 文档分割置信度高，或 `isUtility` 判定为文档/截屏类；如果画面里检测到人脸，则视为人像照片而不打红标（避免老照片带边框被误判）。
+- 文字满幅文档红标（macOS 26+）：`RecognizeDocumentsRequest` 识别整页文字，文字行框覆盖画面 ≥ 5% 也算文档/截图。这一条专门补“没有轮廓、整页都是字”的 PDF 导出图和软件截图：测试里整页排版的文档实测覆盖 36%，画面里一块招牌只有 0.8%，阈值卡在中间。
+- 镜头污渍红标（macOS 26+）：`DetectLensSmudgeRequest` 的置信度 ≥ 0.70 时打红标（镜片油污、水雾、隔着脏玻璃拍的照片，往往整幅糊成一片，和“虚焦”叠在一起时最容易误留）。**注意**：这个阈值是在合成图上定的偏保守值，合成图恒给高分（≥0.98）没有区分度，拿真实拍糊/油污样本校准之后再调 `Preprocess.smudgeConfidence`。
+- 旧系统（macOS 15 及以下）上这两个请求自动跳过，判定逻辑与之前完全一致。
 - 地平倾斜红标：`Vision.DetectHorizonRequest` 检测地平线角度，超过 35° 打红标。该 API 较保守，画面没有可靠地平线时返回空，此时不打红标（宁漏不误）。
 - 闭眼黄标：人脸地标计算 **EAR**（Eye Aspect Ratio，上下眼睑距离 / 眼角水平距离），低于 `--eye-ratio`（默认 0.20）判为闭眼。
 - 断头黄标：人脸框贴近画面上边缘 8% 以内判为头部被裁。
@@ -225,6 +228,10 @@ export PATH="$HOME/.local/bin:$PATH"
 
 **实测速度**：约 40 秒处理 500 张照片（Apple Silicon 本机、Vision 全流程并行分析 + 像素级复核），速度随照片分辨率、机型与后台负载略有浮动。其中像素复核只在分组阶段对候选照片对做，约多花 2 秒 / 500 张。
 
+单张照片的像素部分（灰度转换、曝光直方图、对焦方差、dHash、96×96 指纹）在 2048 px 边长上一共约 3.5 ms（改前约 11 ms），整张照片的 `analyze`（解码 + 7 个 Vision 请求 + 像素部分 + 色调裁剪）约 33 ms。复测：`PICPICKER_PERF=1 swift test -c release --filter PixelPerformanceTests`。
+
+macOS 26 上每张还会多跑两个请求（`DetectLensSmudgeRequest` 约 5 ms、`RecognizeDocumentsRequest` 约 25 ms，实测热态），端到端 `analyze` 在 4032×3024 的 JPEG 上从约 33 ms 变成约 57 ms；按 6 路并行算，500 张照片的分析阶段大约多 2 秒。不想付这个代价可以只在硬件较新时用，或者把这两个请求挪到“所有照片分完组、只对候选组”再跑。
+
 扫描时递归遍历子文件夹，重复照片即使分散在不同子目录也会归入同一组；改名只发生在各自所在的目录里。审阅页顶部会显示预处理汇总，例如：
 
 ```text
@@ -246,7 +253,32 @@ export PATH="$HOME/.local/bin:$PATH"
 --dry-run            只分析并输出计划，不修改任何文件
 --json               配合 --dry-run 输出 JSON，便于脚本消费
 --undo               撤销该文件夹上一次的重命名
+--video <路径>       逐帧分析视频（Vision VideoProcessor），挑封面帧；只读，不动文件
+--fps <数值>         --video 时每秒评分的帧数，默认 0.5（不给 --fps 时每 2 秒一帧）；0 = 每个帧都评分
+--video-json         --video 时输出 JSON（含逐帧分数）
+--video-note <文件>  --video 时把封面帧时间点写进文件，shell 里可直接交给 ffmpeg -ss
+--no-people         跳过人像分组（默认对 ≥ 30 张参与选片的照片自动开启）
 ```
+
+### 视频：挑封面帧
+
+`--video` 用 `Vision.VideoProcessor` 把 `CalculateImageAestheticsScoresRequest` 接在视频流上，逐帧打分，给出最像“封面”的时刻。帧分析只读，不会碰视频文件本身。
+
+```sh
+# 每 2 秒评一帧（默认），输出前 5 名
+picpicker --video ~/Movies/2026-11-11.mov
+
+# 每秒 4 帧，封面时刻写进文件（装了 ffmpeg 的话可以直接截帧）
+picpicker --video ~/Movies/2026-11-11.mov --fps 4 --video-note /tmp/cover.txt
+ffmpeg -ss "$(cat /tmp/cover.txt)" -i ~/Movies/2026-11-11.mov -frames:v 1 cover.jpg
+
+# 每个关键帧都评分，结果给脚本消费
+picpicker --video ~/Movies/2026-11-11.mov --fps 0 --video-json
+```
+
+抽帧本身用系统自带的 `AVAssetImageGenerator`（或装了 ffmpeg 就直接用上面的命令）就行，不需要额外依赖。输出里附带源帧率（再全流跑一遍取相邻帧时间差的中位数）；给了 `--fps` 时按抽样间隔反推，不再全流跑第二遍。
+
+文件不存在、传了文件夹、或者扩展名不是 mov/mp4/m4v 时会直接给出对应提示，不会拿 Vision 那句笼统的 `NSError` 糊弄过去。
 
 示例：
 
@@ -284,7 +316,31 @@ picpicker --undo --folder ~/Pictures/2026-11-11
 
 ## 说明与限制
 
+### 人像分组
+
+参与选片的照片 ≥ 30 张时，PicPicker 会额外给每张照片标一个「人像 #n」：同一次运行里同一个编号就是同一类主体，方便先按人扫一遍。三条原则：
+
+- **只做“分堆”，不做“认人”**：不建人脸库、不跨次运行匹配身份。判定依据是脸框在画面里的大小和角度，所以同一组照片（同机位、同景别）的人像会被归到一起。
+- **先剔除假脸**：`DetectFaceRectanglesRequest` 偶尔会把窗户、花纹、海报上的脸当成人脸，这些框里通常没有人像像素。再用 `GeneratePersonInstanceMaskRequest` 的人像分割算一次覆盖率，低于 25% 的脸框直接丢掉——实测窗外误检的脸框覆盖率是 0，真人脸在 0.6–1.0。
+- **慢的部分全部缓存**：人脸检测有冷启动（首张 4 s 起），所以每张照片的脸框结果缓存在 `~/.cache/picpicker/people/people.json`，带文件大小和 mtime。照片没变时第二次运行直接读缓存、**额外耗时 ≈ 0**（实测 101 张目录：11.5 s → 11.2 s）；只有新拍或改过的照片才会重新检测，按 4 张一批并行。
+
+| 目录 | 张数 | 轻量（`--no-people`） | 首次开启 | 缓存后 |
+| --- | --- | --- | --- | --- |
+| 2025 全年 | 378 | 50.3 s | 133 s | 48.6 s |
+| 2025-08-15 | 101 | 11.5 s | 27 s | 11.2 s |
+| 2025-03-22 | 4 | 0.43 s | 0.44 s | 0.44 s |
+| 摄影社/2026年西外体育节 | 114（1.4 GB） | 8–9.5 s | 68 s | 11–12 s |
+
+西外体育节这组比上一版多 5 张红标，全部是“班级布置”里的作业本/名单页：文字覆盖 9%–48%，被新加的
+「文字满幅文档」判定拦下（上一版漏了）。这一批照片的镜头污渍置信度最高只有 0.011，远低于 0.70，没有误判。
+轻量模式跑这 114 张，除人像分组外的指标与上一版逐项一致。
+
+首次开启的额外耗时来自人脸 + 人像分割模型的冷启动（约 4 s + 3 s）和逐张推理；想省掉就用 `--no-people`。
+
+`--no-people` 是**轻量模式**：除人像分组外，还会跳过 `RecognizeDocumentsRequest`（文档文字）和 `DetectLensSmudgeRequest`（镜片污渍）——这两项每张约 30 ms，是新增的固定成本。轻量模式下除“人像分组”外的判定结果与上一版完全一致（西外体育节 114 张逐项核对无差异）。
+
 - 递归处理所选文件夹内的所有子文件夹，跳过隐藏文件和 `.app`、`.lrlibrary` 等包内容；支持 JPEG、PNG、HEIC/HEIF、TIFF、DNG、CR2/CR3、NEF、ARW 等 macOS ImageIO 能解码的格式。
+- 像素级计算走系统 **Accelerate**（vImage 直方图、vDSP 拉普拉斯与块平均），数值与原标量实现逐位一致——整数运算在 Float/Double 里都是精确的，也没有换成近似核，所以已标定的阈值不用重跑。重复复核的点积仍用标量循环：24²/96² 这种小图上 `vDSP_conv` 的每次调用开销比省下的乘法还多（实测只有 1.2× 收益），不如保持直白。
 - iCloud Drive 中尚未下载到本地的照片会在读取时按需下载，可能较慢。
 - 在受保护目录（桌面、文稿、下载、照片图库等）运行时，终端可能需要在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中授权。
 - 分组偶尔仍会有出入；先用 `d` 试运行，再用 `←` `→` 调整阈值。默认偏保守：宁可漏掉，也不把不同瞬间的照片并成一组。
@@ -300,6 +356,9 @@ Sources/PicPicker/
   Models.swift      数据模型、预处理阈值、选项解析
   Scanner.swift     递归扫描 + 相对路径计算
   Analyzer.swift    Vision 调用、对焦/曝光、闭眼/断头/文档/地平检测
+  PixelMath.swift   像素热路径的 Accelerate 实现（直方图/拉普拉斯方差/块平均）
+  VideoAnalysis.swift 视频逐帧美学评分、封面帧挑选、源帧率测量（Vision VideoProcessor）
+  PeopleGrouping.swift 人像分组：人脸检测 + 人像分割剔假脸 + 轻量聚类 + 结果缓存
   Clustering.swift  相似度矩阵、像素复核、完全链接聚类、连拍辅助、组内选优
   ImagePreview.swift 终端内真彩色大图渲染（24 位色 + 半块字符）
   ToneAnalysis.swift 死黑/死白判定（RAW 二次解码验证是否可拉回）
@@ -310,4 +369,12 @@ Sources/PicPicker/
   Terminal.swift    ANSI/终端尺寸/按键处理
 Tests/PicPickerTests/  单元测试
 build.sh             编译并安装到 PATH
+```
+
+测试放在 iCloud 目录里时 `swift test` 会因为资源分叉导致 codesign 失败，把构建产物放到别处即可：
+
+```sh
+swift test --scratch-path /tmp/picpicker-scratch                     # 全部单测
+PICPICKER_PERF=1 swift test -c release --scratch-path /tmp/picpicker-scratch \
+    --filter 'PixelMathTests|PixelPerformanceTests'                  # 等价性 + 耗时
 ```

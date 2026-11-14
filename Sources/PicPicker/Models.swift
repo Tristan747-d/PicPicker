@@ -19,6 +19,12 @@ struct Options {
     var vlmPairs: Bool = false
     var dumpPairsPath: String?
     var profilePath: String?
+    var videoPath: String?
+    var videoFPS: Double?
+    var videoJSON = false
+    var videoNote: String?
+    /// 轻量模式：关掉人像分组、文档文字识别与镜片污渍检测。
+    var noPeople = false
     var showHelp: Bool = false
 
     static let usage = """
@@ -40,6 +46,11 @@ struct Options {
       --vlm-pairs         额外让视觉模型复核“拿不准的重复候选”（较慢）
       --dump-pairs <文件> 导出候选照片对的像素特征（离线标定用，不改文件）
       --profile <文件>    使用指定的分组参数 JSON（默认 ~/.config/picpicker/grouping.json）
+      --video <路径>      逐帧分析视频（Vision VideoProcessor），挑封面帧；只读，不动文件
+      --fps <数值>        --video 时每秒评分的帧数，不给则每 2 秒一帧；0 = 每帧都评分
+      --video-json        --video 时输出机器可读 JSON（含逐帧分数）
+      --video-note <文件> --video 时把封面帧时间点写进文件（供 ffmpeg -ss 使用）
+      --no-people         轻量模式：跳过人像分组、文档文字识别与镜片污渍检测
       -h, --help          显示帮助
     """
 
@@ -114,6 +125,22 @@ struct Options {
                 if let value = nextValue(arg) {
                     options.profilePath = (value as NSString).expandingTildeInPath
                 }
+            case "--video":
+                if let value = nextValue(arg) {
+                    options.videoPath = (value as NSString).expandingTildeInPath
+                }
+            case "--fps":
+                if let value = nextValue(arg), let number = Double(value), number >= 0 {
+                    options.videoFPS = number
+                }
+            case "--video-json":
+                options.videoJSON = true
+            case "--video-note":
+                if let value = nextValue(arg) {
+                    options.videoNote = value
+                }
+            case "--no-people":
+                options.noPeople = true
             case "-h", "--help":
                 options.showHelp = true
             default:
@@ -167,10 +194,18 @@ final class ImageRecord: @unchecked Sendable {
     var eyesClosedScore: Double?
     var horizonAngle: Double?
     var isDocument = false
+    /// `DetectLensSmudgeRequest` 给出的镜片污渍置信度；旧系统上为 nil。
+    var smudgeConfidence: Double?
+    /// 新版文档识别里文字覆盖画面的比例；旧系统上为 nil。
+    var documentTextArea: Double?
     var redReasons: [String] = []
     var yellowReasons: [String] = []
     var score = 0.0
     var groupID: Int?
+    /// 人像分组编号（同一类主体为同一个号）；只用于审阅展示，不参与重命名。
+    var personID: Int?
+    /// 这张照片里检测到的人脸数量（已剔除误检）。
+    var personFaceCount: Int?
     var targetName: String?
     var distanceToBest: Double?
     var blackClippedFraction = 0.0
@@ -287,6 +322,7 @@ struct AnalysisSummary {
     var isoFlagged: Int = 0
     var redFlagged: Int = 0
     var yellowFlagged: Int = 0
+    var people: Int = 0
     var deadBlack: Int = 0
     var deadWhite: Int = 0
     var rawCompanions: Int = 0
@@ -311,6 +347,10 @@ enum Preprocess {
     static let extremeOverexposureLuma = 0.92
     static let extremeUnderexposureLuma = 0.08
     static let extremeExposureClipped = 0.62
+    /// 文字覆盖画面的比例达到这里才判“文档/截图”，避免把招牌、路牌当文档。
+    static let documentTextArea = 0.05
+    /// 镜片污渍置信度阈值。偏保守：拿真实数据校准后再调。
+    static let smudgeConfidence = 0.70
 }
 
 enum Stage: Equatable {

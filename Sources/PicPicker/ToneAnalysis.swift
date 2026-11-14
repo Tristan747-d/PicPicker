@@ -59,13 +59,22 @@ enum ToneAnalyzer {
         width: Int,
         height: Int
     ) -> ToneClipping {
+        let pixelCount = Double(width * height)
+        guard pixelCount > 0 else { return ToneClipping() }
+
+        // 面积比例和“是否还有细节”都能从一张直方图里读出来，不必多次遍历像素。
+        let histogram = PixelMath.histogram(toneMap, width: width, height: height)
         var result = ToneClipping()
-        result.whiteFraction = fraction(toneMap) { $0 >= whiteLevel }
-        result.blackFraction = fraction(toneMap) { $0 <= blackLevel }
+        result.whiteFraction = Double(
+            histogram[Int(whiteLevel)...].reduce(0, +)
+        ) / pixelCount
+        result.blackFraction = Double(
+            histogram[...Int(blackLevel)].reduce(0, +)
+        ) / pixelCount
+        let isFlat = detailSigma(histogram) < flatDetailSigma
 
         let hasCandidate = max(result.whiteFraction, result.blackFraction) >= rawCandidateThreshold
         guard isRaw, hasCandidate else {
-            let isFlat = detailSigma(toneMap) < flatDetailSigma
             result.isDeadWhite = isFlat && result.whiteFraction >= deadAreaThreshold
             result.isDeadBlack = isFlat && result.blackFraction >= deadAreaThreshold
             return result
@@ -74,7 +83,6 @@ enum ToneAnalyzer {
         guard let whiteSigma = rawStructure(url: url, width: width, height: height, kind: .highlight),
               let blackSigma = rawStructure(url: url, width: width, height: height, kind: .shadow) else {
             // RAW 解码失败时退回保守判断：只按面积标记，不声称可恢复。
-            let isFlat = detailSigma(toneMap) < flatDetailSigma
             result.isDeadWhite = isFlat && result.whiteFraction >= deadAreaThreshold
             result.isDeadBlack = isFlat && result.blackFraction >= deadAreaThreshold
             return result
@@ -117,7 +125,10 @@ enum ToneAnalyzer {
         let isCandidate: (UInt8) -> Bool = kind == .highlight
             ? { $0 >= whiteLevel }
             : { $0 <= blackLevel }
-        return standardDeviation(shiftedPixels, mask: basePixels.map(isCandidate))
+        return PixelMath.maskedStandardDeviation(
+            shiftedPixels,
+            mask: basePixels.map { isCandidate($0) ? 1 : 0 }
+        )
     }
 
     private static func grayPixels(from image: CGImage, width: Int, height: Int) -> [UInt8]? {
@@ -146,40 +157,21 @@ enum ToneAnalyzer {
         return grayPixels(from: cgImage, width: width, height: height)
     }
 
-    private static func fraction(_ pixels: [UInt8], matching: (UInt8) -> Bool) -> Double {
-        guard !pixels.isEmpty else { return 0 }
-        let count = pixels.reduce(0) { $0 + (matching($1) ? 1 : 0) }
-        return Double(count) / Double(pixels.count)
-    }
-
-    private static func standardDeviation(_ pixels: [UInt8], mask: [Bool]) -> Double {
-        var count = 0.0
-        var sum = 0.0
-        var sumSquares = 0.0
-        for index in pixels.indices where mask[index] {
-            let value = Double(pixels[index])
-            count += 1
-            sum += value
-            sumSquares += value * value
-        }
-        guard count > 0 else { return 0 }
-        let mean = sum / count
-        return max(0, sumSquares / count - mean * mean).squareRoot()
-    }
-
     /// 去掉已经写到 255 / 0 的像素之后，剩下区域的归一化标准差。
     ///
     /// 夜景照片大片黑、逆光照片大片白都是正常画面；只有“剩下部分也没有细节”
     /// 才说明这张确实拍废了。
-    private static func detailSigma(_ pixels: [UInt8]) -> Double {
+    private static func detailSigma(_ histogram: [Int]) -> Double {
         var count = 0.0
         var sum = 0.0
         var sumSquares = 0.0
-        for value in pixels where value > blackLevel && value < whiteLevel {
+        for value in (Int(blackLevel) + 1)..<Int(whiteLevel) {
+            let repeats = Double(histogram[value])
+            guard repeats > 0 else { continue }
             let normalized = Double(value) / 255
-            count += 1
-            sum += normalized
-            sumSquares += normalized * normalized
+            count += repeats
+            sum += normalized * repeats
+            sumSquares += normalized * normalized * repeats
         }
         guard count > 0 else { return 0 }
         let mean = sum / count

@@ -18,6 +18,8 @@ final class AppModel: @unchecked Sendable {
         var errorMessage: String?
         var progressNote: String
         var visionNote: String
+        /// 人像分组这一步是否超过了 3 秒（界面据此提示 `--no-people`）。
+        var peopleSlow: Bool
         var isPreview: Bool
     }
 
@@ -38,6 +40,8 @@ final class AppModel: @unchecked Sendable {
     private var errorMessage: String?
     private var progressNote = ""
     private var visionNote = ""
+    /// 人像分组这一步用了多少秒；超过 3 秒时界面上会提示可以用 `--no-people` 跳过。
+    private var peopleSeconds: Double = 0
     private var similarityIndex: SimilarityIndex?
     private var recomputeGeneration = 0
     private var baseGroups: [PhotoGroup] = []
@@ -53,6 +57,10 @@ final class AppModel: @unchecked Sendable {
     var groupingProfile: GroupingProfile
     /// 本机视觉模型（OpenAI 兼容接口）；为 nil 时只用像素比对。
     var visionAssist: VisionAssist?
+    /// 人像分组；关掉后 `--no-people` 不会再花时间在这里。
+    var peopleClustering: Bool
+    /// 参与选片的照片少于这个数时跳过人像分组：模型冷启动的开销在小批量上摊不薄。
+    static let peopleMinimumPhotos = 30
     private var isPreview = false
 
     init(
@@ -64,7 +72,8 @@ final class AppModel: @unchecked Sendable {
         cameraBlur: Bool = true,
         visionConfiguration: VisionConfiguration? = nil,
         dumpPairsPath: String? = nil,
-        groupingProfile: GroupingProfile = .default
+        groupingProfile: GroupingProfile = .default,
+        peopleClustering: Bool = true
     ) {
         self.threshold = threshold
         self.autoApply = autoApply
@@ -75,6 +84,7 @@ final class AppModel: @unchecked Sendable {
         self.visionAssist = visionConfiguration.map(VisionAssist.init(configuration:))
         self.dumpPairsPath = dumpPairsPath
         self.groupingProfile = groupingProfile
+        self.peopleClustering = peopleClustering
     }
 
     func snapshot() -> Snapshot {
@@ -97,6 +107,7 @@ final class AppModel: @unchecked Sendable {
             errorMessage: errorMessage,
             progressNote: progressNote,
             visionNote: visionNote,
+            peopleSlow: peopleSeconds > 3,
             isPreview: isPreview
         )
     }
@@ -198,6 +209,35 @@ final class AppModel: @unchecked Sendable {
                 }
 
                 let pickable = candidates.filter { !$0.isBlurry }
+                // 人像分组放在分组之后：只对还留在选片里的照片做，且不挡后面的流程。
+                // 失败、旧系统、或 `--no-people` 时整段跳过，耗时完全不变。
+                var peopleOutcome: PeopleGrouper.Outcome?
+                if self.peopleClustering, pickable.count >= Self.peopleMinimumPhotos {
+                    let peopleClock = Date()
+                    self.mutate {
+                        self.progressNote = "正在识别人像…"
+                    }
+                    let result = await PeopleGrouper(
+                        home: FileManager.default.homeDirectoryForCurrentUser
+                            .appendingPathComponent(".cache/picpicker/people", isDirectory: true)
+                    ).analyze(pickable) { completed, total in
+                        self.mutate {
+                            self.progressNote = "正在识别人像 \(completed)/\(total)…"
+                        }
+                    }
+                    peopleOutcome = result.outcome
+                    let peopleSeconds = Date().timeIntervalSince(peopleClock)
+                    self.mutate {
+                        self.peopleSeconds = peopleSeconds
+                    }
+                    if let note = result.note {
+                        self.mutate {
+                            self.visionNote = self.visionNote.isEmpty
+                                ? note
+                                : "\(self.visionNote) · \(note)"
+                        }
+                    }
+                }
                 let index = SimilarityIndex(records: pickable, profile: groupingProfile)
                 var grouped = index.groups(threshold: self.currentThreshold)
                 if let dumpPath = self.dumpPairsPath {
@@ -259,6 +299,7 @@ final class AppModel: @unchecked Sendable {
                 }.count
                 nextSummary.blurry = blurry
                 nextSummary.pickable = pickable.count
+                nextSummary.people = peopleOutcome?.people ?? 0
                 nextSummary.groups = grouped.count
                 nextSummary.groupedPhotos = grouped.reduce(0) { $0 + $1.records.count }
 

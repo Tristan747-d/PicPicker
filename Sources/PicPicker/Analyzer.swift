@@ -29,6 +29,21 @@ private struct VisionMetrics {
     let headCutoff: Bool
     let isDocument: Bool
     let horizonAngle: Double?
+    let smudgeConfidence: Double?
+    let documentTextArea: Double?
+}
+
+/// 新版 Vision 文档识别（`RecognizeDocumentsRequest`）的摘要。
+///
+/// 画面里的文字覆盖面积是“整页文档/截图”最可靠的证据：整页 A4 扫描件里
+/// 文字约占 15%–50%，而风景照里的招牌、路牌通常不到 2%。
+struct DocumentReading: Sendable, Equatable {
+    var textArea = 0.0
+    var characters = 0
+    var tables = 0
+    var lists = 0
+    var barcodes = 0
+    var meanConfidence = 0.0
 }
 
 private struct DecodedImage {
@@ -41,7 +56,7 @@ private struct DecodedImage {
 
 enum ImageAnalyzer {
     static var defaultConcurrency: Int {
-        max(2, min(6, ProcessInfo.processInfo.activeProcessorCount / 2))
+        max(2, min(10, ProcessInfo.processInfo.activeProcessorCount))
     }
 
     static func analyzeAll(
@@ -110,6 +125,8 @@ enum ImageAnalyzer {
             record.headCutoff = metrics.headCutoff
             record.isDocument = metrics.isDocument
             record.horizonAngle = metrics.horizonAngle
+            record.smudgeConfidence = metrics.smudgeConfidence
+            record.documentTextArea = metrics.documentTextArea
 
             if metrics.eyesClosed {
                 record.yellowReasons.append("闭眼")
@@ -119,6 +136,16 @@ enum ImageAnalyzer {
             }
             if metrics.isDocument, metrics.faceCount == 0 {
                 record.redReasons.append("文档/截图")
+            } else if let textArea = metrics.documentTextArea,
+                      textArea >= Preprocess.documentTextArea,
+                      metrics.faceCount == 0 {
+                // 几乎没有轮廓、但整页都是文字：PDF 导出图、软件截图这类。
+                record.redReasons.append("文档/截图（文字 \(Int((textArea * 100).rounded()))%）")
+            }
+            if let smudge = metrics.smudgeConfidence,
+               smudge >= Preprocess.smudgeConfidence {
+                // 镜片油污/水雾：几乎整幅画面糊成一片，和“对焦虚”叠在一起时最容易误留。
+                record.redReasons.append("镜头污渍")
             }
             if let angle = metrics.horizonAngle,
                abs(angle) > Preprocess.horizonMaxAngle {
@@ -288,6 +315,7 @@ enum ImageAnalyzer {
                 documentRequest,
                 horizonRequest
             )
+            let extra = await extraMetrics(for: image, hasFaces: !faces.isEmpty)
             return assembleVisionMetrics(
                 feature: feature,
                 aesthetics: aesthetics,
@@ -296,7 +324,8 @@ enum ImageAnalyzer {
                 landmarks: landmarks,
                 document: document,
                 horizon: horizon,
-                imageSize: CGSize(width: image.width, height: image.height)
+                imageSize: CGSize(width: image.width, height: image.height),
+                extra: extra
             )
         } catch {
             async let feature = try? featureRequest.perform(on: image)
@@ -306,6 +335,9 @@ enum ImageAnalyzer {
             async let landmarks = try? landmarkRequest.perform(on: image)
             async let document = try? documentRequest.perform(on: image)
             async let horizon = try? horizonRequest.perform(on: image)
+            // catch 路径里 faces 还是 async let，无法确定 hasFaces；
+            // 失败时按保守策略跑完整 extraMetrics（可能包含文档识别），不影响正确性。
+            let extra = await extraMetrics(for: image, hasFaces: true)
 
             return assembleVisionMetrics(
                 feature: await feature,
@@ -315,7 +347,8 @@ enum ImageAnalyzer {
                 landmarks: await landmarks ?? [],
                 document: await document ?? nil,
                 horizon: await horizon ?? nil,
-                imageSize: CGSize(width: image.width, height: image.height)
+                imageSize: CGSize(width: image.width, height: image.height),
+                extra: await extra
             )
         }
     }
@@ -328,7 +361,8 @@ enum ImageAnalyzer {
         landmarks: [FaceObservation],
         document: DetectedDocumentObservation?,
         horizon: HorizonObservation?,
-        imageSize: CGSize
+        imageSize: CGSize,
+        extra: ExtraMetrics
     ) -> VisionMetrics {
         let faceQualities = faces.compactMap { face -> (Double, Double)? in
             guard let quality = face.captureQuality?.score else { return nil }
@@ -372,8 +406,69 @@ enum ImageAnalyzer {
             eyeRatio: eyeAnalysis.ratio,
             headCutoff: eyeAnalysis.headCutoff,
             isDocument: detectedDocument,
-            horizonAngle: horizonAngle.map { ($0 * 10).rounded() / 10 }
+            horizonAngle: horizonAngle.map { ($0 * 10).rounded() / 10 },
+            smudgeConfidence: extra.smudge,
+            documentTextArea: extra.document.map { ($0.textArea * 10_000).rounded() / 10_000 }
         )
+    }
+
+    /// 进程级开关：`--no-people` 时连镜片污渍/文档文字识别也一起跳过，
+    /// 这两项是每张照片的固定成本（热态约 30 ms），不需要时就不该付。
+    nonisolated(unsafe) static var skipsExtraMetrics = false
+
+    /// macOS 26 起新增的两个请求，旧系统上返回 nil，判定逻辑完全不变。
+    private struct ExtraMetrics {
+        var smudge: Double?
+        var document: DocumentReading?
+    }
+
+    /// 有 face 检测到时跳过 `RecognizeDocumentsRequest`：
+    /// 文档 / 截图不会有人脸，faceCount > 0 的照片已经不会被判文档红标；
+    /// 跳过可以把每张照片的 OCR 文档识别从 26–33ms 省掉（Sport-Day 91/114 张有 face）。
+    private static func extraMetrics(
+        for image: CGImage, hasFaces: Bool
+    ) async -> ExtraMetrics {
+        guard #available(macOS 26.0, *), !skipsExtraMetrics else { return ExtraMetrics() }
+        async let smudge = try? DetectLensSmudgeRequest().perform(on: image)
+        async let document: RecognizeDocumentsRequest.Result? = hasFaces
+            ? nil
+            : (try? await RecognizeDocumentsRequest().perform(on: image))
+        return ExtraMetrics(
+            smudge: await smudge.map { Double($0.confidence) },
+            document: await document.map(summarizeDocuments)
+        )
+    }
+
+    /// 把文档识别的结果压成几个能直接参与判定的数字：文字覆盖面积、字数、
+    /// 表格/列表/条码数量、平均置信度。
+    @available(macOS 26.0, *)
+    private static func summarizeDocuments(_ observations: [DocumentObservation]) -> DocumentReading {
+        var reading = DocumentReading()
+        var confidenceSum = 0.0
+        var confidenceCount = 0
+
+        for observation in observations {
+            let container = observation.document
+            reading.characters += container.text.transcript.count
+            reading.tables += container.tables.count
+            reading.lists += container.lists.count
+            reading.barcodes += container.barcodes.count
+
+            for line in container.text.lines {
+                let box = line.boundingBox.cgRect
+                reading.textArea += Double(box.width * box.height)
+                if let candidate = line.topCandidates(1).first {
+                    confidenceSum += Double(candidate.confidence)
+                    confidenceCount += 1
+                }
+            }
+        }
+
+        reading.textArea = min(1, reading.textArea)
+        if confidenceCount > 0 {
+            reading.meanConfidence = confidenceSum / Double(confidenceCount)
+        }
+        return reading
     }
 
     private struct EyeAnalysis {
@@ -539,20 +634,30 @@ struct GrayImage {
     }
 
     func exposureMetrics() -> ExposureMetrics {
-        var histogram = [Int](repeating: 0, count: 256)
-        var sum = 0.0
-        var sumSquares = 0.0
-
-        pixels.withUnsafeBufferPointer { buffer in
-            for value in buffer {
-                histogram[Int(value)] += 1
-                let normalized = Double(value) / 255
-                sum += normalized
-                sumSquares += normalized * normalized
-            }
+        // 直方图由 vImage 一次扫描得出，逐像素的均值/方差改成 256 次定点统计。
+        let histogram = PixelMath.histogram(pixels, width: width, height: height)
+        let count = Double(width * height)
+        guard count > 0 else {
+            return ExposureMetrics(
+                mean: 0,
+                standardDeviation: 0,
+                clippedFraction: 0,
+                shadowClipped: 0,
+                highlightClipped: 0,
+                score: 0
+            )
         }
 
-        let count = Double(pixels.count)
+        var sum = 0.0
+        var sumSquares = 0.0
+        for value in 0..<histogram.count {
+            let repeats = Double(histogram[value])
+            guard repeats > 0 else { continue }
+            let normalized = Double(value) / 255
+            sum += normalized * repeats
+            sumSquares += normalized * normalized * repeats
+        }
+
         let mean = sum / count
         let variance = max(0, sumSquares / count - mean * mean)
         let std = sqrt(variance)
@@ -589,31 +694,15 @@ struct GrayImage {
         let y1 = min(height - 1, Int(region.maxY.rounded(.up)))
         guard x1 - x0 > 2, y1 - y0 > 2 else { return 0 }
 
-        var sum = 0.0
-        var sumSquares = 0.0
-        var sampleCount = 0
-
-        pixels.withUnsafeBufferPointer { buffer in
-            for y in y0..<y1 {
-                let row = y * width
-                for x in x0..<x1 {
-                    let center = Int(buffer[row + x]) * 4
-                    let response = center
-                        - Int(buffer[row + x - 1])
-                        - Int(buffer[row + x + 1])
-                        - Int(buffer[row - width + x])
-                        - Int(buffer[row + width + x])
-                    let value = Double(response)
-                    sum += value
-                    sumSquares += value * value
-                    sampleCount += 1
-                }
-            }
-        }
-
-        guard sampleCount > 0 else { return 0 }
-        let mean = sum / Double(sampleCount)
-        return max(0, sumSquares / Double(sampleCount) - mean * mean)
+        return PixelMath.laplacianVariance(
+            pixels,
+            width: width,
+            height: height,
+            xStart: x0,
+            yStart: y0,
+            xEnd: x1,
+            yEnd: y1
+        )
     }
 
     func expandedPixelRect(fromNormalized rect: CGRect, padding: CGFloat) -> CGRect? {
@@ -642,32 +731,20 @@ struct GrayImage {
     func dHash() -> UInt64 {
         let targetWidth = 9
         let targetHeight = 8
-        var cells = [Double](repeating: 0, count: targetWidth * targetHeight)
-
-        for cellY in 0..<targetHeight {
-            let y0 = cellY * height / targetHeight
-            let y1 = max(y0 + 1, (cellY + 1) * height / targetHeight)
-            for cellX in 0..<targetWidth {
-                let x0 = cellX * width / targetWidth
-                let x1 = max(x0 + 1, (cellX + 1) * width / targetWidth)
-                var sum = 0
-                var count = 0
-                for y in y0..<min(y1, height) {
-                    let row = y * width
-                    for x in x0..<min(x1, width) {
-                        sum += Int(pixels[row + x])
-                        count += 1
-                    }
-                }
-                cells[cellY * targetWidth + cellX] = count > 0 ? Double(sum) / Double(count) : 0
-            }
-        }
+        let blocks = PixelMath.blockSums(
+            pixels,
+            width: width,
+            height: height,
+            columns: targetWidth,
+            rows: targetHeight
+        )
 
         var hash: UInt64 = 0
         var bit = 0
         for row in 0..<targetHeight {
             for column in 0..<(targetWidth - 1) {
-                if cells[row * targetWidth + column] < cells[row * targetWidth + column + 1] {
+                let cell = row * targetWidth + column
+                if blockMean(blocks, index: cell) < blockMean(blocks, index: cell + 1) {
                     hash |= (1 << UInt64(bit))
                 }
                 bit += 1
@@ -680,27 +757,19 @@ struct GrayImage {
     /// 只用一张小图就能把“同场景不同瞬间”和“同一张照片”区分开。
     func thumbnailSignature() -> ThumbnailSignature {
         let side = ThumbnailSignature.side
+        let blocks = PixelMath.blockSums(
+            pixels,
+            width: width,
+            height: height,
+            columns: side,
+            rows: side
+        )
         var luma = [UInt8](repeating: 0, count: side * side)
-
-        for cellY in 0..<side {
-            let y0 = cellY * height / side
-            let y1 = max(y0 + 1, (cellY + 1) * height / side)
-            for cellX in 0..<side {
-                let x0 = cellX * width / side
-                let x1 = max(x0 + 1, (cellX + 1) * width / side)
-                var sum = 0
-                var count = 0
-                for y in y0..<min(y1, height) {
-                    let row = y * width
-                    for x in x0..<min(x1, width) {
-                        sum += Int(pixels[row + x])
-                        count += 1
-                    }
-                }
-                luma[cellY * side + cellX] = count > 0
-                    ? UInt8(sum / count)
-                    : 0
-            }
+        for index in 0..<luma.count {
+            let count = blocks.counts[index]
+            luma[index] = count > 0
+                ? UInt8(blocks.sums[index] / Double(count))
+                : 0
         }
 
         var edge = [UInt8](repeating: 0, count: side * side)
@@ -730,5 +799,12 @@ struct GrayImage {
         }
 
         return ThumbnailSignature(luma: luma, edge: edge, coarse: coarse)
+    }
+
+    /// 块平均；空块（图像比网格还小时会出现）按 0 处理，与原实现一致。
+    private func blockMean(_ blocks: PixelMath.BlockSums, index: Int) -> Double {
+        let count = blocks.counts[index]
+        guard count > 0 else { return 0 }
+        return blocks.sums[index] / Double(count)
     }
 }
