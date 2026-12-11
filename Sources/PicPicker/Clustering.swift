@@ -4,6 +4,8 @@ import Vision
 struct StructuralScore {
     let luma: Double
     let edge: Double
+    let color: Double
+    let local: Double
 }
 
 /// 像素复核结果缓存：同一对照片只算一次，来回调阈值不重复计算。
@@ -133,9 +135,8 @@ struct SimilarityIndex {
     func groups(threshold: Double, verdicts: [Int: Bool] = [:]) -> [PhotoGroup] {
         guard count > 0 else { return [] }
 
-        let clusters = distances == nil
-            ? onlineClusters(threshold: threshold, verdicts: verdicts)
-            : completeLinkClusters(threshold: threshold, verdicts: verdicts)
+        // 小规模使用预计算矩阵；大规模不建矩阵，但保留 complete-link 语义，内存更低。
+        let clusters = completeLinkClusters(threshold: threshold, verdicts: verdicts)
 
         var rawGroups = clusters
             .filter { $0.count > 1 }
@@ -209,36 +210,6 @@ struct SimilarityIndex {
         return clusters
     }
 
-    /// Very large folders: skip the O(n²) matrix and compare each photo only with
-    /// the medoid of each existing cluster.
-    private func onlineClusters(threshold: Double, verdicts: [Int: Bool]) -> [[Int]] {
-        var clusters: [[Int]] = []
-
-        for index in 0..<count where records[index].signature != nil {
-            var bestCluster: Int?
-            var bestDistance = Double.greatestFiniteMagnitude
-
-            for (clusterIndex, members) in clusters.enumerated() {
-                guard let medoid = members.first else { continue }
-                guard isSimilar(index, medoid, threshold: threshold, verdicts: verdicts) else {
-                    continue
-                }
-                let candidate = distance(index, medoid)
-                if candidate < bestDistance {
-                    bestDistance = candidate
-                    bestCluster = clusterIndex
-                }
-            }
-
-            if let bestCluster {
-                clusters[bestCluster].append(index)
-            } else {
-                clusters.append([index])
-            }
-        }
-        return clusters
-    }
-
     private func hammingDistance(_ lhs: UInt64, _ rhs: UInt64) -> Int {
         (lhs ^ rhs).nonzeroBitCount
     }
@@ -279,7 +250,7 @@ struct SimilarityIndex {
 
     /// 像素比对拿不准的照片对（灰区），需要视觉模型给结论。
     func grayBandPairs(threshold: Double) -> [(key: Int, lhs: ImageRecord, rhs: ImageRecord)] {
-        guard count > 1, count <= Self.eagerMatrixLimit else { return [] }
+        guard count > 1 else { return [] }
         var result: [(key: Int, lhs: ImageRecord, rhs: ImageRecord)] = []
         for lhs in 0..<count where records[lhs].signature != nil {
             for rhs in (lhs + 1)..<count where records[rhs].signature != nil {
@@ -300,7 +271,7 @@ struct SimilarityIndex {
 
     /// 离线标定用：把所有候选照片对的像素特征导成 TSV。
     func calibrationRows(threshold: Double, root: URL) -> [String] {
-        guard count > 1, count <= Self.eagerMatrixLimit else { return [] }
+        guard count > 1 else { return [] }
         var rows: [String] = []
         for lhs in 0..<count where records[lhs].signature != nil {
             for rhs in (lhs + 1)..<count where records[rhs].signature != nil {
@@ -312,8 +283,7 @@ struct SimilarityIndex {
                     threshold: threshold,
                     burstRelaxation: burstRelaxation(lhs, rhs)
                 )
-                let grouped = score.luma >= requirement
-                    && score.edge >= requirement - profile.pair.edgeAllowance
+                let grouped = profile.passesPixelGate(score, requirement: requirement)
                 let gap: Double
                 if let a = records[lhs].captureDate, let b = records[rhs].captureDate {
                     gap = abs(a.timeIntervalSince(b)).rounded()
@@ -321,13 +291,15 @@ struct SimilarityIndex {
                     gap = -1
                 }
                 rows.append(String(
-                    format: "%@\t%.1f\t%.1f\t%.1f\t%.4f\t%.4f\t%d\t%@\t%@\t%@",
+                    format: "%@\t%.1f\t%.1f\t%.1f\t%.4f\t%.4f\t%.4f\t%.4f\t%d\t%@\t%@\t%@",
                     root.path,
                     distance(lhs, rhs),
                     Double(hammingDistance(records[lhs].dHash ?? 0, records[rhs].dHash ?? 0)),
                     gap,
                     score.luma,
                     score.edge,
+                    score.color,
+                    score.local,
                     grouped ? 1 : 0,
                     records[lhs].sortKey,
                     records[rhs].sortKey,
@@ -359,11 +331,12 @@ struct SimilarityIndex {
         return score.luma >= requirement - profile.pair.grayTolerance
             && score.luma <= requirement + profile.pair.confidentMargin
             && score.edge >= requirement - 0.25
+            && score.color >= requirement - profile.pair.colorAllowance - 0.20
+            && score.local >= requirement - profile.pair.localAllowance - 0.20
     }
 
     private func isIdenticalCopy(_ score: StructuralScore) -> Bool {
-        score.luma >= profile.pair.identicalLuma
-            && score.edge >= profile.pair.identicalEdge
+        profile.isIdentical(score)
     }
 
     private func isCoarseCandidate(_ lhs: Int, _ rhs: Int) -> Bool {
@@ -404,8 +377,7 @@ struct SimilarityIndex {
             threshold: threshold,
             burstRelaxation: burstRelaxation(lhs, rhs)
         )
-        let pixelVerdict = score.luma >= requirement
-            && score.edge >= requirement - profile.pair.edgeAllowance
+        let pixelVerdict = profile.passesPixelGate(score, requirement: requirement)
         if isIdenticalCopy(score) {
             return pixelVerdict
         }
@@ -453,7 +425,13 @@ struct SimilarityIndex {
     ) -> StructuralScore {
         let key = Self.pairKey(lhs, rhs, count: count)
         return structuralCache.score(for: key) {
-            Self.compare(left, right, profile: profile)
+            Self.compare(
+                left,
+                right,
+                leftColor: records[lhs].colorSignature,
+                rightColor: records[rhs].colorSignature,
+                profile: profile
+            )
         }
     }
 
@@ -466,6 +444,8 @@ struct SimilarityIndex {
     static func compare(
         _ lhs: ThumbnailSignature,
         _ rhs: ThumbnailSignature,
+        leftColor: ColorSignature? = nil,
+        rightColor: ColorSignature? = nil,
         profile: GroupingProfile = .default
     ) -> StructuralScore {
         // 1. 粗层：同时搜索平移和缩放，容忍小幅裁剪 / 画幅差异。
@@ -524,7 +504,7 @@ struct SimilarityIndex {
         )
         // 粗层位置上的相关性已经明显不及格，就没有必要细找。
         if luma < Self.earlyExitFloor {
-            return StructuralScore(luma: luma, edge: 0)
+            return StructuralScore(luma: luma, edge: 0, color: 0, local: 0)
         }
 
         var bestX = baseX
@@ -561,7 +541,123 @@ struct SimilarityIndex {
                 edge = max(edge, candidate)
             }
         }
-        return StructuralScore(luma: luma, edge: edge)
+        let color = colorScore(
+            leftColor: leftColor,
+            rightColor: rightColor,
+            leftZoom: bestLHS,
+            rightZoom: bestRHS,
+            dx: bestX,
+            dy: bestY
+        )
+        let local = localScore(leftLuma, rightLuma, side: size, dx: bestX, dy: bestY)
+        return StructuralScore(luma: luma, edge: edge, color: color, local: local)
+    }
+
+    /// 颜色分数：RGB 通道分别做归一化相关，再取平均；没有颜色签名时中性通过。
+    private static func colorScore(
+        leftColor: ColorSignature?,
+        rightColor: ColorSignature?,
+        leftZoom: Double,
+        rightZoom: Double,
+        dx: Int,
+        dy: Int
+    ) -> Double {
+        guard let leftColor, let rightColor else { return 1 }
+        let side = ColorSignature.side
+        let scale = Double(side) / Double(ThumbnailSignature.side)
+        let cdx = Int((Double(dx) * scale).rounded())
+        let cdy = Int((Double(dy) * scale).rounded())
+        let pairs: [(UInt8, UInt8)] = [
+            (0, 0), (1, 1), (2, 2)
+        ]
+        _ = pairs
+        let channels: [([UInt8], [UInt8])] = [
+            (leftColor.red, rightColor.red),
+            (leftColor.green, rightColor.green),
+            (leftColor.blue, rightColor.blue)
+        ]
+        var total = 0.0
+        for (left, right) in channels {
+            let l = resample(left, side: side, zoom: leftZoom)
+            let r = resample(right, side: side, zoom: rightZoom)
+            total += correlation(l, r, side: side, dx: cdx, dy: cdy)
+        }
+        return total / 3.0
+    }
+
+    /// 在同一次对齐结果上计算 3×3 局部块的最低相关性，避免小主体变化被全图均值稀释。
+    private static func localScore(
+        _ a: [UInt8],
+        _ b: [UInt8],
+        side: Int,
+        dx: Int,
+        dy: Int
+    ) -> Double {
+        let grid = 3
+        var worst = 1.0
+        for gy in 0..<grid {
+            for gx in 0..<grid {
+                let x0 = gx * side / grid
+                let x1 = (gx + 1) * side / grid
+                let y0 = gy * side / grid
+                let y1 = (gy + 1) * side / grid
+                let score = regionCorrelation(
+                    a,
+                    b,
+                    side: side,
+                    dx: dx,
+                    dy: dy,
+                    x0: x0,
+                    x1: x1,
+                    y0: y0,
+                    y1: y1
+                )
+                worst = min(worst, score)
+            }
+        }
+        return worst
+    }
+
+    private static func regionCorrelation(
+        _ a: [UInt8],
+        _ b: [UInt8],
+        side: Int,
+        dx: Int,
+        dy: Int,
+        x0: Int,
+        x1: Int,
+        y0: Int,
+        y1: Int
+    ) -> Double {
+        var n = 0.0
+        var sa = 0.0
+        var sb = 0.0
+        var saa = 0.0
+        var sbb = 0.0
+        var sab = 0.0
+        for y in y0..<y1 {
+            let by = y + dy
+            guard by >= 0, by < side else { continue }
+            let rowA = y * side
+            let rowB = by * side
+            for x in x0..<x1 {
+                let bx = x + dx
+                guard bx >= 0, bx < side else { continue }
+                let va = Double(a[rowA + x])
+                let vb = Double(b[rowB + bx])
+                n += 1
+                sa += va
+                sb += vb
+                saa += va * va
+                sbb += vb * vb
+                sab += va * vb
+            }
+        }
+        guard n >= 64 else { return 1 }
+        let numerator = n * sab - sa * sb
+        let denominator = ((n * saa - sa * sa) * (n * sbb - sb * sb)).squareRoot()
+        guard denominator > 1e-6 else { return 1 }
+        return numerator / denominator
     }
 
     private static func bestShift(

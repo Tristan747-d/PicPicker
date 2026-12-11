@@ -488,6 +488,7 @@ final class PicPickerTests: XCTestCase {
             let requirement = SimilarityIndex.structuralRequirement(threshold: 0.28)
             XCTAssertGreaterThan(score.luma, requirement, "亮度相关过低")
             XCTAssertGreaterThan(score.edge, requirement - 0.10, "梯度相关过低")
+            XCTAssertGreaterThan(score.local, requirement - 0.18, "局部相关过低")
         }
     }
 
@@ -581,20 +582,20 @@ final class PicPickerTests: XCTestCase {
         let requirement = SimilarityIndex.structuralRequirement(threshold: 0.28)
         // 像素刚够、或者差一点没够，都要问模型。
         XCTAssertTrue(SimilarityIndex.needsModel(
-            StructuralScore(luma: requirement + 0.02, edge: requirement),
+            StructuralScore(luma: requirement + 0.02, edge: requirement, color: requirement, local: requirement),
             requirement: requirement
         ))
         XCTAssertTrue(SimilarityIndex.needsModel(
-            StructuralScore(luma: requirement - 0.05, edge: requirement - 0.1),
+            StructuralScore(luma: requirement - 0.05, edge: requirement - 0.1, color: requirement - 0.05, local: requirement - 0.05),
             requirement: requirement
         ))
         // 像素很确信时不必问；差得太远也不必问。
         XCTAssertFalse(SimilarityIndex.needsModel(
-            StructuralScore(luma: 0.99, edge: 0.97),
+            StructuralScore(luma: 0.99, edge: 0.97, color: 0.99, local: 0.99),
             requirement: requirement
         ))
         XCTAssertFalse(SimilarityIndex.needsModel(
-            StructuralScore(luma: requirement - 0.3, edge: requirement - 0.3),
+            StructuralScore(luma: requirement - 0.3, edge: requirement - 0.3, color: requirement - 0.3, local: requirement - 0.3),
             requirement: requirement
         ))
     }
@@ -638,5 +639,45 @@ final class PicPickerTests: XCTestCase {
         XCTAssertEqual(grouped.count, 1)
         XCTAssertEqual(grouped.first?.records.count, 2)
         XCTAssertFalse(grouped.first?.records.contains { $0 === different } ?? true)
+    }
+
+    func testColorDifferenceRejectsGrayIdenticalPair() {
+        let grayPattern = signature(grayImage(scenePattern))
+        let side = ColorSignature.side
+        func channel(_ offset: Int) -> [UInt8] {
+            (0..<(side * side)).map { index in
+                let x = index % side
+                let y = index / side
+                return UInt8(clamping: Int(scenePattern(x * 4 + offset, y * 4 - offset)))
+            }
+        }
+        let sameColor = ColorSignature(red: channel(0), green: channel(0), blue: channel(0))
+        let shiftedColor = ColorSignature(
+            red: channel(80),
+            green: channel(0),
+            blue: channel(160)
+        )
+        let score = SimilarityIndex.compare(
+            grayPattern,
+            grayPattern,
+            leftColor: sameColor,
+            rightColor: shiftedColor
+        )
+        XCTAssertGreaterThan(score.luma, 0.93)
+        XCTAssertLessThan(score.color, 0.81)
+        XCTAssertFalse(GroupingProfile.default.passesPixelGate(score, requirement: 0.93))
+    }
+
+    func testLocalBlockDifferenceRejectsGloballySimilarPair() {
+        let base = signature(grayImage(scenePattern))
+        let changedLocal = signature(grayImage { x, y in
+            if x < 170 && y < 170 {
+                return 120 + sin(Double(x) / 3.0) * sin(Double(y) / 5.0) * 80
+            }
+            return scenePattern(x, y)
+        })
+        let score = SimilarityIndex.compare(base, changedLocal)
+        XCTAssertLessThan(score.local, 0.75)
+        XCTAssertFalse(GroupingProfile.default.passesPixelGate(score, requirement: 0.93))
     }
 }

@@ -14,9 +14,14 @@ struct GroupingProfile: Codable, Sendable {
         var lumaRequirement = 0.930
         /// 梯度相关允许比亮度要求低多少。
         var edgeAllowance = 0.10
+        /// 彩色相关允许比亮度要求低多少。
+        var colorAllowance = 0.12
+        /// 3×3 局部块相关允许比全局亮度要求低多少。
+        var localAllowance = 0.18
         /// 两项都超过这里视为“同一张图的副本”，直接成组。
         var identicalLuma = 0.985
         var identicalEdge = 0.95
+        var identicalColor = 0.95
         /// 亮度相关低于要求这么多以内，交给模型/人工复核。
         var grayTolerance = 0.12
         /// 亮度相关高出要求这么多，像素证据已足够，不再复核。
@@ -38,10 +43,16 @@ struct GroupingProfile: Codable, Sendable {
                 ?? fallback.lumaRequirement
             edgeAllowance = try container.decodeIfPresent(Double.self, forKey: .edgeAllowance)
                 ?? fallback.edgeAllowance
+            colorAllowance = try container.decodeIfPresent(Double.self, forKey: .colorAllowance)
+                ?? fallback.colorAllowance
+            localAllowance = try container.decodeIfPresent(Double.self, forKey: .localAllowance)
+                ?? fallback.localAllowance
             identicalLuma = try container.decodeIfPresent(Double.self, forKey: .identicalLuma)
                 ?? fallback.identicalLuma
             identicalEdge = try container.decodeIfPresent(Double.self, forKey: .identicalEdge)
                 ?? fallback.identicalEdge
+            identicalColor = try container.decodeIfPresent(Double.self, forKey: .identicalColor)
+                ?? fallback.identicalColor
             grayTolerance = try container.decodeIfPresent(Double.self, forKey: .grayTolerance)
                 ?? fallback.grayTolerance
             confidentMargin = try container.decodeIfPresent(Double.self, forKey: .confidentMargin)
@@ -128,12 +139,25 @@ struct GroupingProfile: Codable, Sendable {
 
     /// 像素分数是否落在需要模型/人工复核的灰区。
     func needsModel(_ score: StructuralScore, requirement: Double) -> Bool {
-        guard !(score.luma >= pair.identicalLuma && score.edge >= pair.identicalEdge) else {
+        guard !isIdentical(score) else {
             return false
         }
         return score.luma >= requirement - pair.grayTolerance
             && score.luma <= requirement + pair.confidentMargin
             && score.edge >= requirement - 0.25
+    }
+
+    func isIdentical(_ score: StructuralScore) -> Bool {
+        score.luma >= pair.identicalLuma
+            && score.edge >= pair.identicalEdge
+            && score.color >= pair.identicalColor
+    }
+
+    func passesPixelGate(_ score: StructuralScore, requirement: Double) -> Bool {
+        score.luma >= requirement
+            && score.edge >= requirement - pair.edgeAllowance
+            && score.color >= requirement - pair.colorAllowance
+            && score.local >= requirement - pair.localAllowance
     }
 
     static func load(path: String?) -> GroupingProfile {

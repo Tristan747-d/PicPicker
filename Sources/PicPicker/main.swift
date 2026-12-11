@@ -46,6 +46,9 @@ func writeCoverNote(_ frame: VideoKeyFrame?, to path: String?) throws {
 }
 
 let options = Options.parse(CommandLine.arguments)
+// 必须在隔离 stdout 前记录真实终端状态：隔离后 STDOUT_FILENO 指向 /dev/null，
+// 否则无参数启动会被误判为非交互模式。
+let isInteractiveTerminal = isInteractive
 isolateStdoutForNoisyLibraries()
 Preprocess.isoLimit = options.isoLimit
 Preprocess.blurRelativeCutoff = options.blurRatio
@@ -74,25 +77,14 @@ if videoPath != nil && (options.folder != nil || options.undo) {
     exit(2)
 }
 
+// 不在启动时猜当前目录：无参数时直接进入界面选文件夹；
+// 非交互模式没有文件夹选择界面，必须用 --folder 明确指定。
 var folder = options.folder
-// `--video` 只分析那一个文件，不再去猜当前目录。
-if folder == nil, videoPath == nil {
-    let candidate = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-    let contents = (try? FileManager.default.contentsOfDirectory(
-        at: candidate,
-        includingPropertiesForKeys: nil
-    )) ?? []
-    if contents.contains(where: {
-        ImageScanner.allExtensions.contains($0.pathExtension.lowercased())
-    }) {
-        folder = candidate
-    }
-}
 
 // `--video` 模式不需要 AppModel；用 `if videoPath == nil` 判断后直接退出。
 let model = AppModel(
     threshold: options.threshold,
-    autoApply: options.apply || (!isInteractive && !options.dryRun),
+    autoApply: options.apply || (!isInteractiveTerminal && !options.dryRun),
     jsonOutput: options.json,
     dryRun: options.dryRun,
     preferRaw: options.preferRaw,
@@ -109,13 +101,13 @@ let model = AppModel(
     peopleClustering: !options.noPeople
 )
 
-if folder == nil, !isInteractive, !options.undo, videoPath == nil {
+if folder == nil, !isInteractiveTerminal, !options.undo, videoPath == nil {
     FileHandle.standardError.write(Data("非交互模式需要使用 --folder 指定文件夹\n".utf8))
     exit(2)
 }
 
 if options.undo {
-    guard let folder = folder ?? (isInteractive ? TUI.defaultFolder() : nil) else {
+    guard let folder = folder ?? (isInteractiveTerminal ? TUI.defaultFolder() : nil) else {
         FileHandle.standardError.write(Data("撤销需要 --folder 指定文件夹\n".utf8))
         exit(2)
     }

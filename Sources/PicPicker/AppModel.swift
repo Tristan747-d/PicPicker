@@ -242,7 +242,7 @@ final class AppModel: @unchecked Sendable {
                 var grouped = index.groups(threshold: self.currentThreshold)
                 if let dumpPath = self.dumpPairsPath {
                     let rows = index.calibrationRows(threshold: self.currentThreshold, root: folder)
-                    let header = "root\tdist\thash\tgap\tluma\tedge\tgrouped\ta\tb\tburst"
+                    let header = "root\tdist\thash\tgap\tluma\tedge\tcolor\tlocal\tgrouped\ta\tb\tburst"
                     let text = ([header] + rows).joined(separator: "\n") + "\n"
                     try? text.write(toFile: dumpPath, atomically: true, encoding: .utf8)
                 }

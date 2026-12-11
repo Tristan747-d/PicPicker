@@ -185,6 +185,8 @@ final class ImageRecord: @unchecked Sendable {
     var lens: String?
     /// 与 RAW 同名的 JPG：不单独分析，跟随 RAW 一起改名。
     var companionOf: ImageRecord?
+    /// 彩色通道签名，用于补充灰度结构比对。
+    var colorSignature: ColorSignature?
     var isBlurry = false
     var captureDate: Date?
     var sequenceKey: String?
@@ -313,6 +315,14 @@ struct ThumbnailSignature: Sendable {
     let edge: [UInt8]
     /// 粗对齐用小图：比 96×96 快 16 倍，先把平移量找出来。
     let coarse: [UInt8]
+}
+
+/// 小尺寸的彩色通道签名；只在最终像素复核阶段参与比较。
+struct ColorSignature: Sendable {
+    static let side = 48
+    let red: [UInt8]
+    let green: [UInt8]
+    let blue: [UInt8]
 }
 
 struct AnalysisSummary {

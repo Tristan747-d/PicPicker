@@ -193,6 +193,7 @@ enum ImageAnalyzer {
             record.sharpness = normalizeSharpness(sharpness)
             record.dHash = gray.dHash()
             record.signature = gray.thumbnailSignature()
+            record.colorSignature = ColorSignature(cgImage: image)
             record.score = finalScore(for: record)
         } catch {
             record.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -295,6 +296,17 @@ enum ImageAnalyzer {
     }
 
     private static func visionMetrics(for image: CGImage) async -> VisionMetrics {
+        // 并行批次里偶发的请求失败单张重试一次：
+        // 失败时 faces 会变成空数组，图里有人脸的照片会被误判成“文档/截图”，
+        // 而这类误判不会抛错，只会静默改变红标结果。
+        if let metrics = await visionMetricsOnce(for: image) {
+            return metrics
+        }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        return await visionMetricsOnce(for: image) ?? failedVisionMetrics(for: image)
+    }
+
+    private static func visionMetricsOnce(for image: CGImage) async -> VisionMetrics? {
         let featureRequest = GenerateImageFeaturePrintRequest()
         let aestheticsRequest = CalculateImageAestheticsScoresRequest()
         let faceRequest = DetectFaceCaptureQualityRequest()
@@ -316,6 +328,9 @@ enum ImageAnalyzer {
                 horizonRequest
             )
             let extra = await extraMetrics(for: image, hasFaces: !faces.isEmpty)
+            if extra.document != nil {
+                recordVisionFailure(image, stage: "extra", faces: faces.count)
+            }
             return assembleVisionMetrics(
                 feature: feature,
                 aesthetics: aesthetics,
@@ -328,29 +343,53 @@ enum ImageAnalyzer {
                 extra: extra
             )
         } catch {
-            async let feature = try? featureRequest.perform(on: image)
-            async let aesthetics = try? aestheticsRequest.perform(on: image)
-            async let faces = try? faceRequest.perform(on: image)
-            async let saliency = try? saliencyRequest.perform(on: image)
-            async let landmarks = try? landmarkRequest.perform(on: image)
-            async let document = try? documentRequest.perform(on: image)
-            async let horizon = try? horizonRequest.perform(on: image)
-            // catch 路径里 faces 还是 async let，无法确定 hasFaces；
-            // 失败时按保守策略跑完整 extraMetrics（可能包含文档识别），不影响正确性。
-            let extra = await extraMetrics(for: image, hasFaces: true)
-
-            return assembleVisionMetrics(
-                feature: await feature,
-                aesthetics: await aesthetics,
-                faces: await faces ?? [],
-                saliency: await saliency,
-                landmarks: await landmarks ?? [],
-                document: await document ?? nil,
-                horizon: await horizon ?? nil,
-                imageSize: CGSize(width: image.width, height: image.height),
-                extra: await extra
-            )
+            recordVisionFailure(image, stage: "main", faces: nil)
+            return nil
         }
+    }
+
+    private static let failureLogLock = NSLock()
+    private static var failureLogURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache/picpicker/vision-failures.log")
+    }
+
+    private static func recordVisionFailure(_ image: CGImage, stage: String, faces: Int?) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let line = "\(stamp)\t\(stage)\t\(image.width)x\(image.height)\tfaces=\(faces.map(String.init) ?? "?")\n"
+        failureLogLock.lock()
+        defer { failureLogLock.unlock() }
+        let url = failureLogURL
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        if let handle = try? FileHandle(forWritingTo: url) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: Data(line.utf8))
+        } else {
+            try? Data(line.utf8).write(to: url)
+        }
+    }
+
+    /// 重试仍然失败时的保守结果：不凭“没检测到人脸”给文档红标。
+    private static func failedVisionMetrics(for image: CGImage) -> VisionMetrics {
+        VisionMetrics(
+            featurePrint: nil,
+            aesthetics: nil,
+            isUtility: false,
+            faceQuality: nil,
+            faceCount: 1,
+            salientRect: nil,
+            eyesClosed: false,
+            eyeRatio: nil,
+            headCutoff: false,
+            isDocument: false,
+            horizonAngle: nil,
+            smudgeConfidence: nil,
+            documentTextArea: nil
+        )
     }
 
     private static func assembleVisionMetrics(
@@ -806,5 +845,41 @@ struct GrayImage {
         let count = blocks.counts[index]
         guard count > 0 else { return 0 }
         return blocks.sums[index] / Double(count)
+    }
+}
+
+extension ColorSignature {
+    init?(cgImage: CGImage) {
+        let side = ColorSignature.side
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { return nil }
+
+        var buffer = [UInt8](repeating: 0, count: side * side * 4)
+        let created = buffer.withUnsafeMutableBytes { raw -> Bool in
+            guard let context = CGContext(
+                data: raw.baseAddress,
+                width: side,
+                height: side,
+                bitsPerComponent: 8,
+                bytesPerRow: side * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            context.interpolationQuality = .high
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: side, height: side))
+            return true
+        }
+        guard created else { return nil }
+
+        var red = [UInt8](repeating: 0, count: side * side)
+        var green = [UInt8](repeating: 0, count: side * side)
+        var blue = [UInt8](repeating: 0, count: side * side)
+        for index in 0..<(side * side) {
+            red[index] = buffer[index * 4]
+            green[index] = buffer[index * 4 + 1]
+            blue[index] = buffer[index * 4 + 2]
+        }
+        self.init(red: red, green: green, blue: blue)
     }
 }

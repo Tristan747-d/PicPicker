@@ -26,7 +26,7 @@ import os
 import re
 import sys
 
-COLUMNS = ["root", "dist", "hash", "gap", "luma", "edge", "grouped", "a", "b", "burst"]
+COLUMNS = ["root", "dist", "hash", "gap", "luma", "edge", "color", "local", "grouped", "a", "b", "burst"]
 GROUP_PREFIX = re.compile(r"^(\d{1,3})-(.+)$")
 CAMERA_PREFIX = re.compile(r"^(DSC|IMG|TSY|FHZ|WYL|LYZ|ZRY|EN7W|DSCF|_?TSY_|_?DSC_|IMG_)")
 
@@ -51,6 +51,8 @@ def load_rows(paths, labels=None):
                     "gap": float(parts[index["gap"]]),
                     "luma": float(parts[index["luma"]]),
                     "edge": float(parts[index["edge"]]),
+                    "color": float(parts[index["color"]]),
+                    "local": float(parts[index["local"]]),
                     "grouped": int(parts[index["grouped"]]),
                     "a": parts[index["a"]],
                     "b": parts[index["b"]],
@@ -119,9 +121,10 @@ def solve(rows, margin):
     rows = [r for r in rows if r.get("label") in ("same", "different")]
     if not rows:
         return None
-    """在 (luma, edge) 平面找一条“亮度阈值 + 梯度相对余量”的分界线。
+    """在 (luma, edge, color, local) 维度找“亮度阈值 + 相对余量”的分界线。
 
-    形式：ok = luma >= T and edge >= T - allowance。
+    形式：ok = luma >= T and edge >= T - allowance
+          and color >= T - color_allowance and local >= T - local_allowance。
     目标：先让所有错误合并为 0，再尽量少漏掉真实重复。
     """
     best = None
@@ -129,23 +132,26 @@ def solve(rows, margin):
     for T10 in range(600, 996):
         threshold = T10 / 1000
         # 候选余量只取到需要的最小值，太大会误合并。
-        for allowance in (0.0, 0.05, 0.10, 0.15, 0.20):
-            bad = [
-                r for r in rows
-                if r["label"] == "different" and r["luma"] >= threshold and r["edge"] >= threshold - allowance
-            ]
-            if bad:
-                continue
-            missed = [
-                r for r in positives
-                if not (r["luma"] >= threshold and r["edge"] >= threshold - allowance)
-            ]
-            # 与错误样本的边界留出 margin，避免贴着噪声取阈值。
-            if any(r["luma"] >= threshold - margin for r in rows if r["label"] == "different"):
-                continue
-            score = (len(missed), threshold)
-            if best is None or score < best[0]:
-                best = (score, threshold, allowance)
+        for allowance in (0.05, 0.10, 0.15):
+            for color_allowance in (0.08, 0.12, 0.18):
+                for local_allowance in (0.12, 0.18, 0.25):
+                    def ok(r):
+                        return (
+                            r["luma"] >= threshold
+                            and r["edge"] >= threshold - allowance
+                            and r["color"] >= threshold - color_allowance
+                            and r["local"] >= threshold - local_allowance
+                        )
+                    bad = [r for r in rows if r["label"] == "different" and ok(r)]
+                    if bad:
+                        continue
+                    missed = [r for r in positives if not ok(r)]
+                    # 与错误样本的边界留出 margin，避免贴着噪声取阈值。
+                    if any(r["luma"] >= threshold - margin for r in rows if r["label"] == "different"):
+                        continue
+                    score = (len(missed), threshold)
+                    if best is None or score < best[0]:
+                        best = (score, threshold, allowance, color_allowance, local_allowance)
     return best
 
 
@@ -158,15 +164,28 @@ def sweep(rows, relaxation):
     for step in range(100, 996, 5):
         threshold = step / 1000
         allowance = 0.10
+        color_allowance = 0.12
+        local_allowance = 0.18
         line = threshold - allowance
         def need(row):
             return threshold - (relaxation if row["burst"] else 0.0)
 
         needed = [need(r) for r in positives]
-        fp = [r for r in negatives if r["luma"] >= need(r) and r["edge"] >= need(r) - allowance]
+        fp = [
+            r for r in negatives
+            if r["luma"] >= need(r)
+            and r["edge"] >= need(r) - allowance
+            and r["color"] >= need(r) - color_allowance
+            and r["local"] >= need(r) - local_allowance
+        ]
         fn = [
             r for r, need in zip(positives, needed)
-            if not (r["luma"] >= need and r["edge"] >= need - allowance)
+            if not (
+                r["luma"] >= need
+                and r["edge"] >= need - allowance
+                and r["color"] >= need - color_allowance
+                and r["local"] >= need - local_allowance
+            )
         ]
         recall = (len(positives) - len(fn)) / len(positives) if positives else 1.0
         worst = max((r["luma"] for r in fp), default=None)
@@ -217,6 +236,9 @@ def main():
     _, threshold, allowance = solved
     pair["lumaRequirement"] = round(threshold, 3)
     pair["edgeAllowance"] = round(allowance, 3)
+    if len(solved) >= 5:
+        pair["colorAllowance"] = round(solved[3], 3)
+        pair["localAllowance"] = round(solved[4], 3)
 
     # 连拍放宽量：取“连拍对里最差的真实重复”与“负样本里最强的连拍对”之间的中点。
     burst_pos = [r for r in positive if r["burst"]]
