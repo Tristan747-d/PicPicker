@@ -44,6 +44,8 @@ final class AppModel: @unchecked Sendable {
     private var peopleSeconds: Double = 0
     private var similarityIndex: SimilarityIndex?
     private var recomputeGeneration = 0
+    /// 每次 start / cancel 递增；旧的 detached 分析任务靠它自行退出。
+    private var runGeneration = 0
     private var baseGroups: [PhotoGroup] = []
     /// 跟随 RAW 改名的同名 JPG，不参与评分和分组。
     private var rawCompanions: [ImageRecord] = []
@@ -135,11 +137,16 @@ final class AppModel: @unchecked Sendable {
 
     func start(folder: URL) {
         setFolder(folder)
+        let generation: Int = mutateReturning {
+            self.runGeneration += 1
+            return self.runGeneration
+        }
 
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             do {
                 let scanned = try ImageScanner.scan(folder: folder)
+                guard self.isCurrent(generation) else { return }
                 let pairing = self.preferRaw
                     ? RawPairing.split(scanned)
                     : RawPairing.Split(urls: scanned, companions: [:])
@@ -156,13 +163,16 @@ final class AppModel: @unchecked Sendable {
 
                 let analyzed = await ImageAnalyzer.analyzeAll(urls: urls) { completed, name in
                     self.mutate {
+                        guard self.runGeneration == generation else { return }
                         self.completed = completed
                         self.currentName = name
                         self.progressNote = "提取指纹 · 美学评分 · EXIF/ISO · 对焦/曝光 · 死黑死白"
                     }
                 }
+                guard self.isCurrent(generation) else { return }
 
                 await self.reviewDocumentFlags(analyzed)
+                guard self.isCurrent(generation) else { return }
 
                 self.mutate {
                     self.stage = .grouping
@@ -303,7 +313,9 @@ final class AppModel: @unchecked Sendable {
                 nextSummary.groups = grouped.count
                 nextSummary.groupedPhotos = grouped.reduce(0) { $0 + $1.records.count }
 
+                guard self.isCurrent(generation) else { return }
                 self.mutate {
+                    guard self.runGeneration == generation else { return }
                     self.records = ordered + companions
                     self.similarityIndex = index
                     self.baseGroups = grouped
@@ -319,7 +331,54 @@ final class AppModel: @unchecked Sendable {
                     self.beginApply(preview: false)
                 }
             } catch {
+                guard self.isCurrent(generation) else { return }
                 self.fail(error.localizedDescription)
+            }
+        }
+    }
+
+    func cancel() {
+        mutate {
+            runGeneration += 1
+            stage = .menu
+            progressNote = ""
+            currentName = ""
+            completed = 0
+            endedAt = Date()
+        }
+    }
+
+    private func isCurrent(_ generation: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return runGeneration == generation
+    }
+
+    private func mutateReturning<T>(_ block: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return block()
+    }
+
+    func setThreshold(_ value: Double) {
+        let next = min(0.60, max(0.10, value))
+        lock.lock()
+        let changed = abs(next - threshold) > 0.0001
+        threshold = next
+        if changed { recomputeGeneration += 1 }
+        let generation = recomputeGeneration
+        let index = similarityIndex
+        lock.unlock()
+        guard changed, let index else { return }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            let grouped = index.groups(threshold: next)
+            self.mutate {
+                guard self.recomputeGeneration == generation else { return }
+                self.baseGroups = grouped
+                self.groups = self.refine(groups: grouped)
+                self.summary.groups = self.groups.count
+                self.summary.groupedPhotos = self.groups.reduce(0) { $0 + $1.records.count }
             }
         }
     }
@@ -398,6 +457,18 @@ final class AppModel: @unchecked Sendable {
             record.isUserExcluded = excluded
             if excluded {
                 record.isUserWinner = false
+                record.isUserKept = false
+            }
+            regenerateGroups()
+        }
+    }
+
+    func keep(_ record: ImageRecord) {
+        mutate {
+            record.isUserKept = true
+            record.isUserExcluded = false
+            if let group = groups.first(where: { $0.records.contains { $0 === record } }) {
+                for member in group.records { member.isUserWinner = member === record }
             }
             regenerateGroups()
         }
@@ -448,6 +519,7 @@ final class AppModel: @unchecked Sendable {
             for record in records {
                 record.isUserExcluded = false
                 record.isUserWinner = false
+                record.isUserKept = false
             }
             regenerateGroups()
         }
@@ -460,7 +532,7 @@ final class AppModel: @unchecked Sendable {
             return
         }
         let flaggedCount = records.filter {
-            !$0.isUserExcluded
+            !$0.isUserExcluded && !$0.isUserKept
                 && ($0.isExcludedFromPicking || $0.isBlurry || $0.hasYellowFlag)
         }.count
         guard !groups.isEmpty || flaggedCount > 0 else {

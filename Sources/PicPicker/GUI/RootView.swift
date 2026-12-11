@@ -1,0 +1,468 @@
+import AppKit
+import QuickLookUI
+import SwiftUI
+
+struct RootView: View {
+    @EnvironmentObject private var model: AppViewModel
+
+    var body: some View {
+        Group {
+            if model.folder == nil, model.snapshot.stage == .menu {
+                WelcomeView()
+            } else {
+                ReviewView()
+            }
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .toolbar {
+            ToolbarItemGroup(placement: .navigation) {
+                Button {
+                    model.chooseFolder()
+                } label: {
+                    Label("打开", systemImage: "folder.badge.plus")
+                }
+                .help("选择要整理的照片文件夹")
+
+                Button {
+                    model.restart()
+                } label: {
+                    Label("重新扫描", systemImage: "arrow.clockwise")
+                }
+                .help("重新分析当前文件夹")
+                .disabled(model.folder == nil || isBusy)
+            }
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                if model.snapshot.stage == .reviewing || model.snapshot.stage == .finished {
+                    ThresholdControl()
+                }
+
+                if isBusy {
+                    Button {
+                        model.cancel()
+                    } label: {
+                        Label("取消", systemImage: "xmark.circle")
+                    }
+                    .help("停止当前分析")
+                }
+
+                Button {
+                    model.preview()
+                } label: {
+                    Label("试运行", systemImage: "doc.text.magnifyingglass")
+                }
+                .disabled(!canApply)
+                .help("只生成计划，不修改任何文件")
+
+                Button {
+                    model.showApplyConfirmation = true
+                } label: {
+                    Label("移入废纸篓", systemImage: "checkmark.circle.fill")
+                }
+                .disabled(!canApply)
+                .keyboardShortcut(.return, modifiers: [.command])
+                .help("把未设为最优或保留的照片移入废纸篓")
+
+                Button {
+                    model.undo()
+                } label: {
+                    Label("撤销", systemImage: "arrow.uturn.backward")
+                }
+                .disabled(model.snapshot.stage != .finished)
+                .help("撤销上一次重命名与 Finder 标签")
+            }
+        }
+        .confirmationDialog(
+            "确认移入废纸篓？",
+            isPresented: $model.showApplyConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("确认移入废纸篓（\(model.unapprovedPhotoCount) 张）", role: .destructive) {
+                model.trashUnapprovedPhotos()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(trashSummary)
+        }
+        .alert("废纸篓操作", isPresented: Binding(
+            get: { model.trashResultMessage != nil },
+            set: { if !$0 { model.trashResultMessage = nil } }
+        )) {
+            Button("好") { model.trashResultMessage = nil }
+        } message: {
+            Text(model.trashResultMessage ?? "")
+        }
+    }
+
+    private var isBusy: Bool {
+        switch model.snapshot.stage {
+        case .scanning, .analyzing, .grouping, .applying: return true
+        default: return false
+        }
+    }
+
+    private var canApply: Bool {
+        model.snapshot.stage == .reviewing && model.unapprovedPhotoCount > 0 && !model.isTrashing
+    }
+
+    private var trashSummary: String {
+        "将把未标为绿色（未设为最优或保留）的 \(model.unapprovedPhotoCount) 张照片移入 macOS 废纸篓。此操作不写入 Finder 标签，也不执行重命名。"
+    }
+}
+
+struct WelcomeView: View {
+    @EnvironmentObject private var model: AppViewModel
+    @State private var isTargeted = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Spacer()
+
+            VStack(spacing: 18) {
+                Image(systemName: "photo.stack")
+                    .font(.system(size: 54, weight: .light))
+                    .foregroundStyle(.tint)
+
+                Text("Picpicker选片 V6")
+                    .font(.system(size: 30, weight: .semibold, design: .rounded))
+
+                Text("本地识别重复与连拍，挑出每组最佳照片，按组重命名并打 Finder 标签")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+
+                Button {
+                    model.chooseFolder()
+                } label: {
+                    Label("选择照片文件夹", systemImage: "folder")
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
+
+                Text("也可以把文件夹拖到这里")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(44)
+            .frame(maxWidth: 620)
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .strokeBorder(
+                                isTargeted ? Color.accentColor : Color.clear,
+                                style: StrokeStyle(lineWidth: 2, dash: [7, 5])
+                            )
+                    )
+            )
+            .dropDestination(for: URL.self) { urls, _ in
+                guard let url = urls.first else { return false }
+                var isDirectory: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+                      isDirectory.boolValue else { return false }
+                model.open(folder: url)
+                return true
+            } isTargeted: { isTargeted = $0 }
+
+            Spacer()
+
+            Text("所有推理在本机完成，照片不会上传")
+                .font(.footnote)
+                .foregroundStyle(.tertiary)
+                .padding(.bottom, 24)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct ReviewView: View {
+    @EnvironmentObject private var model: AppViewModel
+    @State private var keyboardMonitor: Any?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            StageBanner()
+
+            if model.snapshot.stage == .reviewing || model.snapshot.stage == .finished || isFailed {
+                HStack(spacing: 0) {
+                    ReviewCanvas()
+                        .frame(minWidth: 560, maxWidth: .infinity)
+                    if model.showInspector {
+                        Divider()
+                        InspectorPanel()
+                            .frame(width: 292)
+                            .transition(.move(edge: .trailing))
+                    }
+                }
+            } else {
+                ProgressView(value: progressFraction) {
+                    Text(model.snapshot.progressNote.isEmpty ? "处理中…" : model.snapshot.progressNote)
+                } currentValueLabel: {
+                    Text(progressLabel)
+                        .monospacedDigit()
+                }
+                .progressViewStyle(.linear)
+                .padding(48)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if let report = model.snapshot.applyReport, model.snapshot.stage == .finished {
+                ApplyReportBar(report: report)
+            }
+        }
+        .onAppear(perform: installKeyboardMonitor)
+        .onDisappear(perform: removeKeyboardMonitor)
+    }
+
+    private func installKeyboardMonitor() {
+        guard keyboardMonitor == nil else { return }
+        keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak model] event in
+            guard let model,
+                  model.snapshot.stage == .reviewing || model.snapshot.stage == .finished else { return event }
+            guard event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
+                  !(event.window is QLPreviewPanel) else { return event }
+
+            switch event.keyCode {
+            case 123:
+                model.selectAdjacentGroup(-1)
+                return nil
+            case 124:
+                model.selectAdjacentGroup(1)
+                return nil
+            case 49:
+                guard let record = model.hoveredRecord else { return event }
+                model.preview(record)
+                return nil
+            default:
+                break
+            }
+
+            guard let key = event.charactersIgnoringModifiers?.lowercased(),
+                  let record = model.hoveredRecord else { return event }
+            if key == "p" {
+                if model.selectedGroup?.id == 0 || record.isExcludedFromPicking || record.hasYellowFlag { model.keep(record) }
+                else { model.setWinner(record) }
+                return nil
+            }
+            if key == "x" {
+                model.setExcluded(record, excluded: !record.isUserExcluded)
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func removeKeyboardMonitor() {
+        if let keyboardMonitor { NSEvent.removeMonitor(keyboardMonitor) }
+        keyboardMonitor = nil
+    }
+
+    private var isFailed: Bool {
+        if case .failed = model.snapshot.stage { return true }
+        return false
+    }
+
+    private var progressFraction: Double {
+        let snapshot = model.snapshot
+        guard snapshot.total > 0 else { return 0 }
+        return min(1, Double(snapshot.completed) / Double(snapshot.total))
+    }
+
+    private var progressLabel: String {
+        let snapshot = model.snapshot
+        if snapshot.total > 0 {
+            return "\(snapshot.completed)/\(snapshot.total)  \(snapshot.currentName)"
+        }
+        return snapshot.currentName
+    }
+}
+
+struct StageBanner: View {
+    @EnvironmentObject private var model: AppViewModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.title3)
+                    .foregroundStyle(tint)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.headline)
+                    if let folder = model.snapshot.folder ?? model.folder {
+                        Text(folder.path)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                Spacer(minLength: 12)
+
+                if model.snapshot.stage == .reviewing || model.snapshot.stage == .finished {
+                    let summary = model.snapshot.summary
+                    HStack(spacing: 14) {
+                        StatChip(title: "照片", value: "\(summary.analyzed)", tint: .secondary)
+                        StatChip(title: "重复组", value: "\(model.groups.filter { $0.id != 0 }.count)", tint: .accentColor)
+                        StatChip(title: "红标", value: "\(summary.redFlagged)", tint: .red)
+                        StatChip(title: "黄标", value: "\(summary.yellowFlagged)", tint: .orange)
+                        StatChip(title: "虚焦", value: "\(summary.blurry)", tint: .brown)
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
+
+            if let group = model.selectedGroup,
+               model.snapshot.stage == .reviewing || model.snapshot.stage == .finished {
+                GroupStrip(group: group)
+            }
+        }
+        .background(.bar)
+    }
+
+    private var title: String {
+        switch model.snapshot.stage {
+        case .menu: return "准备中"
+        case .scanning: return "正在扫描文件夹"
+        case .analyzing: return "正在分析照片"
+        case .grouping: return "正在计算相似度"
+        case .reviewing: return "审阅分组结果"
+        case .applying: return "正在执行文件操作"
+        case .finished: return "已完成"
+        case .failed(let message): return "失败：\(message)"
+        }
+    }
+
+    private var icon: String {
+        switch model.snapshot.stage {
+        case .menu: return "photo.stack"
+        case .scanning: return "folder"
+        case .analyzing: return "sparkles"
+        case .grouping: return "square.stack.3d.up"
+        case .reviewing: return "square.grid.2x2"
+        case .applying: return "gearshape.2"
+        case .finished: return "checkmark.seal"
+        case .failed: return "exclamationmark.triangle"
+        }
+    }
+
+    private var tint: Color {
+        switch model.snapshot.stage {
+        case .failed: return .red
+        case .finished: return .green
+        case .reviewing: return .accentColor
+        default: return .secondary
+        }
+    }
+}
+
+struct StatChip: View {
+    let title: String
+    let value: String
+    let tint: Color
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 1) {
+            Text(value)
+                .font(.system(size: 28, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(tint)
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// 顶部统计条下方的组号与连拍状态，可左右切换组。
+struct GroupStrip: View {
+    @EnvironmentObject private var model: AppViewModel
+    let group: PhotoGroup
+
+    private var index: Int? {
+        model.groups.firstIndex { $0.id == group.id }
+    }
+
+    private var displayedGroupNumber: Int {
+        guard group.id != 0, let index else { return 0 }
+        return model.groups[..<index].filter { $0.id != 0 }.count + 1
+    }
+
+    private var duplicateGroupCount: Int {
+        model.groups.filter { $0.id != 0 }.count
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button {
+                step(-1)
+            } label: {
+                Image(systemName: "chevron.left")
+            }
+            .buttonStyle(.borderless)
+            .disabled((index ?? 0) <= 0)
+            .help("上一组")
+
+            HStack(spacing: 7) {
+                Text(group.id == 0 ? "第 0 组" : "第 \(displayedGroupNumber) / \(duplicateGroupCount) 组")
+                    .font(.system(size: 18, weight: .semibold, design: .rounded).monospacedDigit())
+                Text("\(group.records.count) 张")
+                    .font(.system(size: 15, weight: .medium, design: .rounded))
+                    .foregroundStyle(.secondary)
+                if group.id != 0, group.isBurst {
+                    Label("连拍", systemImage: "bolt.fill")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.16), in: Capsule())
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            Button {
+                step(1)
+            } label: {
+                Image(systemName: "chevron.right")
+            }
+            .buttonStyle(.borderless)
+            .disabled((index ?? 0) >= model.groups.count - 1)
+            .help("下一组")
+
+            if group.id == 0 {
+                Label("红黄标优先", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.orange)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    model.showInspector.toggle()
+                }
+            } label: {
+                Image(systemName: model.showInspector ? "sidebar.right" : "sidebar.trailing")
+            }
+            .buttonStyle(.borderless)
+            .help("显示/隐藏 EXIF 栏")
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 8)
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
+    private func step(_ delta: Int) {
+        guard let index else { return }
+        let next = min(model.groups.count - 1, max(0, index + delta))
+        guard next != index else { return }
+        model.select(group: model.groups[next])
+    }
+}

@@ -79,7 +79,7 @@ enum FileActions {
     static func preprocess(records: [ImageRecord], root: URL) -> PreprocessResult {
         var result = PreprocessResult()
 
-        for record in records where record.isAnalyzed && !record.isUserExcluded {
+        for record in records where record.isAnalyzed && !record.isUserExcluded && !record.isUserKept {
             if isLocked(record.url) {
                 result.failures.append("文件被锁定（uchg），跳过标签与移动 \(record.sortKey)")
                 continue
@@ -238,15 +238,15 @@ enum FileActions {
         report.renamedCount = report.renames.count
         report.taggedCount = groups.count
         report.highISOMarkedCount = records.filter {
-            $0.isHighISOJPG && !$0.isUserExcluded
+            $0.isHighISOJPG && !$0.isUserExcluded && !$0.isUserKept
         }.count
         report.redTaggedCount = records.filter {
-            $0.isAnalyzed && $0.isExcludedFromPicking && !$0.isUserExcluded
+            $0.isAnalyzed && $0.isExcludedFromPicking && !$0.isUserExcluded && !$0.isUserKept
         }.count
         report.yellowTaggedCount = records.filter {
-            $0.isAnalyzed && !$0.isExcludedFromPicking && $0.hasYellowFlag && !$0.isUserExcluded
+            $0.isAnalyzed && !$0.isExcludedFromPicking && $0.hasYellowFlag && !$0.isUserExcluded && !$0.isUserKept
         }.count
-        report.movedToBlurryCount = records.filter { $0.isBlurry && !$0.isUserExcluded }.count
+        report.movedToBlurryCount = records.filter { $0.isBlurry && !$0.isUserExcluded && !$0.isUserKept }.count
         return report
     }
 
@@ -256,7 +256,7 @@ enum FileActions {
         report.failures.append(contentsOf: lockedFolderNotices(records: records, groups: groups))
         let preprocessResult = preprocess(records: records, root: root)
         report.highISOMarkedCount = records.filter {
-            $0.isAnalyzed && $0.isHighISOJPG && !$0.isUserExcluded
+            $0.isAnalyzed && $0.isHighISOJPG && !$0.isUserExcluded && !$0.isUserKept
         }.count
         report.redTaggedCount = preprocessResult.redTagChanges.count
         report.yellowTaggedCount = preprocessResult.yellowTagChanges.count

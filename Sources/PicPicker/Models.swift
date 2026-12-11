@@ -26,6 +26,8 @@ struct Options {
     /// 轻量模式：关掉人像分组、文档文字识别与镜片污渍检测。
     var noPeople = false
     var showHelp: Bool = false
+    /// 强制使用 SwiftUI 图形界面（Finder 双击时会自动进入）。
+    var gui = false
 
     static let usage = """
     用法: picpicker [选项]
@@ -50,6 +52,7 @@ struct Options {
       --fps <数值>        --video 时每秒评分的帧数，不给则每 2 秒一帧；0 = 每帧都评分
       --video-json        --video 时输出机器可读 JSON（含逐帧分数）
       --video-note <文件> --video 时把封面帧时间点写进文件（供 ffmpeg -ss 使用）
+      --gui               打开图形界面（Finder 双击 .app 时自动使用）
       --no-people         轻量模式：跳过人像分组、文档文字识别与镜片污渍检测
       -h, --help          显示帮助
     """
@@ -141,6 +144,8 @@ struct Options {
                 }
             case "--no-people":
                 options.noPeople = true
+            case "--gui":
+                options.gui = true
             case "-h", "--help":
                 options.showHelp = true
             default:
@@ -217,6 +222,8 @@ final class ImageRecord: @unchecked Sendable {
     var isDeadWhite = false
     /// 审阅阶段手动排除：不参与重命名，也不写入任何标签。
     var isUserExcluded = false
+    /// 用户明确保留照片时，略过红/黄标与虚焦自动处理。
+    var isUserKept = false
     /// 审阅阶段手动指定为组内最佳。
     var isUserWinner = false
     var error: String?

@@ -293,7 +293,7 @@ enum Renderer {
             return
         }
 
-        Terminal.write("\(Ansi.bold)Picpicker选片 V5\(Ansi.reset)\n")
+        Terminal.write("\(Ansi.bold)Picpicker选片 V6\(Ansi.reset)\n")
         if let folder = snapshot.folder {
             Terminal.write("文件夹  \(folder.path)\n")
         }
@@ -635,7 +635,7 @@ enum TUI {
         }
 
         let folder: URL?
-        if let path = Input.choose("Picpicker选片 V5 · 选择要整理的照片文件夹", choices: choices, selected: 0) {
+        if let path = Input.choose("Picpicker选片 V6 · 选择要整理的照片文件夹", choices: choices, selected: 0) {
             if path == "pick" {
                 folder = FolderChooser.choose(startingAt: pictures)
             } else {
@@ -844,7 +844,7 @@ enum GroupListScreen {
         let spinner = spinnerFrames[tick % spinnerFrames.count]
         switch snapshot.stage {
         case .menu:
-            return Screen(text: Layout.frame(title: "Picpicker选片 V5", subtitle: "准备中", body: [], footer: "", width: width))
+            return Screen(text: Layout.frame(title: "Picpicker选片 V6", subtitle: "准备中", body: [], footer: "", width: width))
         case .scanning:
             let body = [
                 "  \(Ansi.cyan)\(spinner)\(Ansi.reset) 正在读取 \(snapshot.folder?.lastPathComponent ?? "文件夹")…",
@@ -852,7 +852,7 @@ enum GroupListScreen {
                 "  扫描支持的图片格式（JPEG / HEIC / PNG / TIFF / RAW）"
             ]
             return Screen(text: Layout.frame(
-                title: "Picpicker选片 V5",
+                title: "Picpicker选片 V6",
                 subtitle: "扫描中",
                 body: body,
                 footer: "\(Ansi.gray)Ctrl-C 取消\(Ansi.reset)",
@@ -883,7 +883,7 @@ enum GroupListScreen {
             let folder = snapshot.folder?.path ?? ""
             body.append("  \(Ansi.dim)\(DisplayWidth.truncate(folder, to: max(10, width - 6)))\(Ansi.reset)")
             return Screen(text: Layout.frame(
-                title: "Picpicker选片 V5",
+                title: "Picpicker选片 V6",
                 subtitle: "分析中",
                 body: body,
                 footer: "\(Ansi.gray)识别完成后可调整分组阈值，再确认执行 · Ctrl-C 取消\(Ansi.reset)",
@@ -891,7 +891,7 @@ enum GroupListScreen {
             ))
         case .grouping:
             return Screen(text: Layout.frame(
-                title: "Picpicker选片 V5",
+                title: "Picpicker选片 V6",
                 subtitle: "分组中",
                 body: [
                     "  已完成 \(snapshot.summary.analyzed) 张图片分析。",
@@ -1002,7 +1002,7 @@ enum GroupListScreen {
         }
 
         var text = Layout.frame(
-            title: "Picpicker选片 V5",
+            title: "Picpicker选片 V6",
             subtitle: snapshot.folder?.lastPathComponent ?? "",
             body: body,
             footer: footer,

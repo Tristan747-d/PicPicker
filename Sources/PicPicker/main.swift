@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 
@@ -38,6 +39,17 @@ func writeStdout(_ text: String) {
     }
 }
 
+/// 是否走图形界面：`--gui` 显式指定，或由 Finder 双击启动（无终端、带 bundle）。
+func shouldLaunchGUI(options: Options) -> Bool {
+    if options.gui { return true }
+    guard Bundle.main.bundleIdentifier != nil else { return false }
+    return !isatty(STDIN_FILENO).isTTY
+}
+
+extension Int32 {
+    var isTTY: Bool { self == 1 }
+}
+
 /// 把封面帧时间点写进文件，方便 shell 里接着调用 `ffmpeg -ss` 抽帧。
 func writeCoverNote(_ frame: VideoKeyFrame?, to path: String?) throws {
     guard let frame, let path else { return }
@@ -46,6 +58,13 @@ func writeCoverNote(_ frame: VideoKeyFrame?, to path: String?) throws {
 }
 
 let options = Options.parse(CommandLine.arguments)
+
+// Finder 双击 .app 或显式 --gui 时进入 SwiftUI 界面；
+// 从终端运行时保持原有 TUI / CLI 行为不变。
+if shouldLaunchGUI(options: options) {
+    PicPickerGUI.launch()
+}
+
 // 必须在隔离 stdout 前记录真实终端状态：隔离后 STDOUT_FILENO 指向 /dev/null，
 // 否则无参数启动会被误判为非交互模式。
 let isInteractiveTerminal = isInteractive
