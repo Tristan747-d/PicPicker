@@ -44,7 +44,7 @@ struct PicPickerApp: App {
         }
 
     var body: some Scene {
-        Window("Picpicker选片 V6", id: "main") {
+        Window("Picpicker选片 V6.5", id: "main") {
             RootView()
                 .environmentObject(model)
                 .frame(minWidth: 1080, minHeight: 680)

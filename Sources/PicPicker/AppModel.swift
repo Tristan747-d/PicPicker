@@ -12,6 +12,8 @@ final class AppModel: @unchecked Sendable {
         var endedAt: Date?
         var records: [ImageRecord]
         var groups: [PhotoGroup]
+        /// 初始像素分组成员固定不变，供 GUI 保留每组布局与组号。
+        var baseGroups: [PhotoGroup]
         var summary: AnalysisSummary
         var applyReport: ApplyReport?
         var undoReport: UndoReport?
@@ -103,6 +105,7 @@ final class AppModel: @unchecked Sendable {
             endedAt: endedAt,
             records: records,
             groups: groups,
+            baseGroups: baseGroups,
             summary: summary,
             applyReport: applyReport,
             undoReport: undoReport,
@@ -463,26 +466,30 @@ final class AppModel: @unchecked Sendable {
         }
     }
 
-    func keep(_ record: ImageRecord) {
+    func keep(_ record: ImageRecord, additive: Bool = false) {
         mutate {
             record.isUserKept = true
             record.isUserExcluded = false
-            if let group = groups.first(where: { $0.records.contains { $0 === record } }) {
+            if !additive, let group = groups.first(where: { $0.records.contains { $0 === record } }) {
                 for member in group.records { member.isUserWinner = member === record }
             }
             regenerateGroups()
         }
     }
 
-    func setWinner(_ record: ImageRecord) {
+    func setWinner(_ record: ImageRecord, additive: Bool = false) {
         mutate {
             guard let group = groups.first(where: { group in
                 group.records.contains { $0 === record }
             }) else {
                 return
             }
-            for member in group.records {
-                member.isUserWinner = member === record
+            if additive {
+                record.isUserWinner.toggle()
+            } else {
+                for member in group.records {
+                    member.isUserWinner = member === record
+                }
             }
             record.isUserExcluded = false
             regenerateGroups()

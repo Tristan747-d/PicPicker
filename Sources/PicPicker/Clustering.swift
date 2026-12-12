@@ -777,7 +777,6 @@ enum GroupEditor {
             let id = offset + 1
             for member in entry.members {
                 member.groupID = id
-                member.isUserWinner = member === entry.winner && member.isUserWinner
                 member.distanceToBest = member === entry.winner
                     ? 0
                     : distance(member, entry.winner)

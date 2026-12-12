@@ -8,7 +8,7 @@ struct InspectorPanel: View {
     @State private var loadedURL: URL?
 
     private var record: ImageRecord? {
-        model.hoveredRecord ?? model.selectedGroup?.winner
+        model.hoveredRecord
     }
 
     private var isHovering: Bool { model.hoveredRecord != nil }
@@ -18,9 +18,11 @@ struct InspectorPanel: View {
             HStack(spacing: 6) {
                 Image(systemName: isHovering ? "cursorarrow.rays" : "info.circle")
                     .foregroundStyle(.secondary)
-                Text(isHovering ? "悬停照片信息" : "当前最佳照片")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
+                if isHovering {
+                    Text("悬停照片信息")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
             }
             .padding(.horizontal, 14)
@@ -69,7 +71,12 @@ struct InspectorPanel: View {
                     .padding(14)
                 }
             } else {
-                ContentUnavailableView("没有照片", systemImage: "photo")
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(.regularMaterial)
+                    .blur(radius: 18)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(14)
+                    .accessibilityHidden(true)
             }
         }
         .background(.regularMaterial)

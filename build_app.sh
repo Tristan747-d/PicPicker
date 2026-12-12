@@ -5,8 +5,8 @@ cd "$(dirname "$0")"
 
 APP_NAME="PicPicker"
 BUNDLE_ID="com.tristan.picpicker"
-VERSION="6.1"
-BUILD_NUMBER="7"
+VERSION="6.5"
+BUILD_NUMBER="1"
 
 echo "==> 编译 release"
 swift build -c release

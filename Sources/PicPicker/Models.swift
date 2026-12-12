@@ -292,9 +292,30 @@ struct PhotoGroup: @unchecked Sendable {
     var id: Int
     var records: [ImageRecord]
     var winner: ImageRecord
+    /// 无重复照片的审阅批次，不属于像素重复组。
+    var isReviewBatch: Bool = false
+    /// 分组完成时的成员顺序；审阅阶段的排除/恢复不改动版面。
+    var layoutOrder: [ObjectIdentifier] = []
+
+    init(id: Int, records: [ImageRecord], winner: ImageRecord) {
+        self.id = id
+        self.records = records
+        self.winner = winner
+        self.layoutOrder = records.map(ObjectIdentifier.init)
+    }
 
     var sortedRecords: [ImageRecord] {
-        records.sorted { naturalCompare($0.originalName, $1.originalName) }
+        guard !layoutOrder.isEmpty else {
+            return records.sorted { naturalCompare($0.originalName, $1.originalName) }
+        }
+        let positions = Dictionary(uniqueKeysWithValues: layoutOrder.enumerated().map { ($1, $0) })
+        return records.sorted {
+            let lhs = positions[ObjectIdentifier($0)] ?? Int.max
+            let rhs = positions[ObjectIdentifier($1)] ?? Int.max
+            return lhs == rhs
+                ? naturalCompare($0.originalName, $1.originalName)
+                : lhs < rhs
+        }
     }
 
     /// 组内成员是否来自同一目录、同一文件名前缀，且编号连续（允许少量缺号）。

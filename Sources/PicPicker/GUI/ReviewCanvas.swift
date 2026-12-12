@@ -10,6 +10,11 @@ struct ReviewCanvas: View {
                 GeometryReader { geometry in
                     AdaptiveReviewGrid(group: group, availableSize: geometry.size)
                 }
+                .id(group.id)
+                .transition(.asymmetric(
+                    insertion: .opacity.combined(with: .scale(scale: 0.985)),
+                    removal: .opacity.combined(with: .scale(scale: 1.015))
+                ))
             } else {
                 ContentUnavailableView(
                     "没有重复组",
@@ -26,8 +31,10 @@ struct ReviewCanvas: View {
 }
 
 private struct AdaptiveReviewGrid: View {
+    @EnvironmentObject private var model: AppViewModel
     let group: PhotoGroup
     let availableSize: CGSize
+    @State private var frozenLayout: FrozenGridLayout?
 
     private let gap: CGFloat = 16
     private let maximumTileWidth: CGFloat = 920
@@ -127,11 +134,185 @@ private struct AdaptiveReviewGrid: View {
     }
 
     var body: some View {
-        if records.count < 6 {
-            smallGroupLayout
-        } else {
-            twoRowLayout
+        let layout = frozenLayout ?? FrozenGridLayout(groupID: group.id, layout: GridLayout.make(group: group, size: availableSize))
+        fixedGrid(layout)
+            .onAppear {
+                if frozenLayout == nil {
+                    frozenLayout = layout
+                }
+            }
+    }
+
+    private func fixedGrid(_ layout: FrozenGridLayout) -> some View {
+        let placements = layout.layout
+        return GeometryReader { _ in
+            if placements.isPanorama {
+                ScrollView(.horizontal) {
+                    HStack(alignment: .top, spacing: layout.gap) {
+                        ForEach(placements.columns, id: \.index) { column in
+                            VStack(spacing: layout.rowGap) {
+                                fixedTile(column.top, layout: layout)
+                                fixedTile(column.bottom, layout: layout)
+                            }
+                            .frame(width: layout.columnWidth, alignment: .top)
+                            .id(column.index)
+                        }
+                    }
+                    .padding(22)
+                }
+            } else {
+                ZStack(alignment: .topLeading) {
+                    ForEach(placements.slots, id: \.index) { slot in
+                        fixedTile(slot, layout: layout)
+                            .id(slot.index)
+                            .frame(width: layout.tileWidth, height: layout.imageAreaHeight + layout.captionHeight, alignment: .top)
+                            .position(
+                                x: slot.centerX,
+                                y: CGFloat(slot.row) * (layout.imageAreaHeight + layout.captionHeight + layout.rowGap)
+                                    + (layout.imageAreaHeight + layout.captionHeight) / 2
+                            )
+                    }
+                }
+                .frame(
+                    width: layout.horizontalInset * 2 + CGFloat(placements.columnsCount) * layout.tileWidth
+                        + CGFloat(max(0, placements.columnsCount - 1)) * layout.gap,
+                    height: CGFloat(max(1, placements.rowsCount)) * (layout.imageAreaHeight + layout.captionHeight)
+                        + CGFloat(max(0, placements.rowsCount - 1)) * layout.rowGap,
+                    alignment: .topLeading
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private func fixedTile(_ slot: GridSlot?, layout: FrozenGridLayout) -> some View {
+        if let slot {
+            ReviewTile(
+                record: slot.record,
+                group: group,
+                tileWidth: layout.tileWidth,
+                maxImageHeight: layout.imageAreaHeight
+            )
+            .frame(width: layout.tileWidth, height: layout.imageAreaHeight + layout.captionHeight, alignment: .top)
+            .clipped()
+        } else {
+            Color.clear
+                .frame(width: layout.tileWidth, height: layout.imageAreaHeight + layout.captionHeight)
+        }
+    }
+}
+
+private struct FrozenGridLayout {
+    let groupID: Int
+    let layout: GridLayout
+    let gap: CGFloat = 16
+    let rowGap: CGFloat = 20
+
+    var tileWidth: CGFloat { layout.tileWidth }
+    var cellHeight: CGFloat { layout.cellHeight }
+    var columnWidth: CGFloat { layout.tileWidth }
+    var captionHeight: CGFloat { 58 }
+    var imageAreaHeight: CGFloat { layout.cellHeight }
+    var imageAreaWidth: CGFloat { layout.tileWidth }
+    var horizontalInset: CGFloat { layout.horizontalInset }
+    var totalHeight: CGFloat { layout.totalHeight }
+    var topInset: CGFloat { layout.topInset }
+    var verticalInset: CGFloat { layout.verticalInset }
+}
+
+private struct GridSlot {
+    let index: Int
+    let record: ImageRecord
+    let column: Int
+    let row: Int
+    let centerX: CGFloat
+}
+
+private struct GridLayout {
+    var slots: [GridSlot] = []
+    var columns: [(index: Int, top: GridSlot?, bottom: GridSlot?)] = []
+    var columnsCount = 1
+    var tileWidth: CGFloat = 300
+    var cellHeight: CGFloat = 250
+    var horizontalInset: CGFloat = 0
+    var topInset: CGFloat = 0
+    var verticalInset: CGFloat = 0
+    var totalHeight: CGFloat = 300
+    var isPanorama = false
+    var rowsCount = 1
+    var viewport = CGSize(width: 1, height: 1)
+    var aspectRatio: CGFloat = 4.0 / 3.0
+
+    static func make(group: PhotoGroup, size: CGSize) -> GridLayout {
+        let records = group.sortedRecords
+        let gap: CGFloat = 16
+        let contentWidth = max(1, size.width - 48)
+        let contentHeight = max(1, size.height - 44)
+        let maximumTileWidth: CGFloat = contentWidth - gap
+
+        func width(columns: Int) -> CGFloat {
+            min(maximumTileWidth, (contentWidth - CGFloat(max(0, columns - 1)) * gap) / CGFloat(max(1, columns)))
+        }
+        func height(rows: Int) -> CGFloat {
+            let captions: CGFloat = 58
+            let rowSpacing = CGFloat(max(0, rows - 1)) * 20
+            return max(1, (contentHeight - CGFloat(rows) * captions - rowSpacing) / CGFloat(max(1, rows)))
+        }
+
+        var result = GridLayout()
+        result.viewport = size
+        let count = records.count
+        guard count > 0 else { return result }
+
+        if count >= 6 {
+            let totalColumns = (count + 1) / 2
+            let visibleColumns = max(2, min(4, Int((contentWidth + gap) / (300 + gap))))
+            result.tileWidth = width(columns: min(totalColumns, visibleColumns))
+            result.cellHeight = height(rows: 2)
+            result.columnsCount = totalColumns
+            result.isPanorama = true
+            result.columns = (0..<totalColumns).map { column in
+                let topIndex = column * 2
+                let bottomIndex = topIndex + 1
+            let topInset = CGFloat(column) * (result.tileWidth + gap)
+                return (
+                    column,
+                    topIndex < count ? GridSlot(index: topIndex, record: records[topIndex], column: column, row: 0, centerX: topInset + result.tileWidth / 2) : nil,
+                    bottomIndex < count ? GridSlot(index: bottomIndex, record: records[bottomIndex], column: column, row: 1, centerX: topInset + result.tileWidth / 2) : nil
+                )
+            }
+            result.totalHeight = contentHeight
+            return result
+        }
+
+        let rows = count <= 2 ? 1 : 2
+        let columns = count == 1 ? 1 : (count >= 3 ? 2 : 2)
+        result.tileWidth = width(columns: columns)
+        result.cellHeight = height(rows: rows)
+        result.columnsCount = columns
+        result.rowsCount = rows
+
+        let coordinates: [(Int, Int)]
+        switch count {
+        case 1: coordinates = [(0, 0)]
+        case 2: coordinates = [(0, 0), (1, 0)]
+        case 3: coordinates = [(0, 0), (0, 1), (1, 1)]
+        case 4: coordinates = [(0, 0), (1, 0), (0, 1), (1, 1)]
+        default: coordinates = [(1, 0), (2, 0), (0, 1), (1, 1), (2, 1)]
+        }
+        result.slots = coordinates.enumerated().map { index, point in
+            let column = point.0
+            let center: CGFloat
+            if count == 3, index == 0 {
+                center = result.tileWidth + gap / 2
+            } else {
+                center = CGFloat(column) * (result.tileWidth + gap) + result.tileWidth / 2
+            }
+            return GridSlot(index: index, record: records[index], column: column, row: point.1, centerX: center)
+        }
+        return result
     }
 }
 
@@ -142,12 +323,14 @@ struct ReviewTile: View {
     let group: PhotoGroup
     let tileWidth: CGFloat
     let maxImageHeight: CGFloat
+    var captionHeight: CGFloat = 58
 
     @State private var isHovering = false
     @State private var imageAspectRatio: CGFloat = 4.0 / 3.0
 
-    private var isWinner: Bool { group.id != 0 && record === group.winner }
+    private var isWinner: Bool { group.id != 0 && (record === group.winner || record.isUserWinner) }
     private var isExcluded: Bool { record.isUserExcluded }
+    private var isDissolved: Bool { model.isPhotoDissolved(record) }
     private var thumbnailWidth: CGFloat { min(tileWidth, maxImageHeight * imageAspectRatio) }
     private var thumbnailHeight: CGFloat { min(maxImageHeight, thumbnailWidth / max(0.01, imageAspectRatio)) }
     private var status: TileStatus { TileStatus(record: record, isWinner: isWinner, isExcluded: isExcluded) }
@@ -159,6 +342,12 @@ struct ReviewTile: View {
                 ThumbnailView(record: record, side: nil, aspectRatio: nil, fitWithinFrame: true) { ratio in
                     imageAspectRatio = ratio
                 }
+                .opacity(isExcluded ? (isDissolved ? 0 : 0.28) : 1)
+                .saturation(isExcluded ? 0.05 : 1)
+                .blur(radius: isExcluded ? (isDissolved ? 8 : 2) : 0)
+                .scaleEffect(isExcluded ? (isDissolved ? 0.84 : 0.98) : 1)
+                .animation(.easeInOut(duration: 0.42), value: isExcluded)
+                .animation(.easeInOut(duration: 0.52), value: isDissolved)
             }
             .frame(width: thumbnailWidth, height: thumbnailHeight)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -182,10 +371,13 @@ struct ReviewTile: View {
             .overlay {
                 if isExcluded {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(.black.opacity(0.45))
+                        .fill(.black.opacity(isDissolved ? 0 : 0.45))
+                        .animation(.easeInOut(duration: 0.52), value: isDissolved)
                     Label("已排除", systemImage: "xmark.circle.fill")
                         .font(.headline)
                         .foregroundStyle(.white)
+                        .opacity(isDissolved ? 0 : 1)
+                        .animation(.easeInOut(duration: 0.52), value: isDissolved)
                 }
             }
             .overlay(alignment: .bottom) {
@@ -201,6 +393,7 @@ struct ReviewTile: View {
             .onHover { inside in
                 isHovering = inside
                 model.hoveredRecord = inside ? record : nil
+                if inside { model.focus(record) }
             }
             .frame(maxWidth: .infinity)
 
@@ -224,24 +417,50 @@ struct ReviewTile: View {
             }
             .padding(.top, 8)
             .padding(.horizontal, 2)
+            .frame(height: captionHeight - 8, alignment: .top)
+            .clipped()
         }
+        .frame(height: maxImageHeight + captionHeight, alignment: .top)
         .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture().onEnded { model.focus(record) })
         .contextMenu {
-            Button(group.id == 0 ? "保留这张" : "设为最佳") {
-                if group.id == 0 || record.isExcludedFromPicking || record.hasYellowFlag { model.keep(record) }
+            Button(group.id == 0 || group.isReviewBatch ? "保留这张" : "设为最佳") {
+                if group.id == 0 || group.isReviewBatch || record.isExcludedFromPicking || record.hasYellowFlag { model.keep(record) }
                 else { model.setWinner(record) }
             }
-            .disabled((group.id == 0 || record.isExcludedFromPicking || record.hasYellowFlag) ? record.isUserKept : isWinner)
+            .disabled((group.id == 0 || group.isReviewBatch || record.isExcludedFromPicking || record.hasYellowFlag) ? record.isUserKept : (record === group.winner || record.isUserWinner))
             Button(isExcluded ? "恢复到选片" : "排除这张") {
                 model.setExcluded(record, excluded: !isExcluded)
             }
             Divider()
             Button("用默认程序打开") { model.open(record) }
         }
+        .transition(.asymmetric(
+            insertion: .opacity.combined(with: .scale(scale: 0.97)),
+            removal: .modifier(
+                active: DissolveRemovalModifier(opacity: 0, saturation: 0.05, blur: 8, scale: 0.82),
+                identity: DissolveRemovalModifier(opacity: 1, saturation: 1, blur: 0, scale: 1)
+            )
+        ))
     }
 
     private var tileScale: CGFloat {
         min(1, max(0.6, (thumbnailHeight + 24) / 300))
+    }
+}
+
+private struct DissolveRemovalModifier: ViewModifier {
+    let opacity: Double
+    let saturation: Double
+    let blur: CGFloat
+    let scale: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(opacity)
+            .saturation(saturation)
+            .blur(radius: blur)
+            .scaleEffect(scale)
     }
 }
 
@@ -253,12 +472,12 @@ struct HoverActions: View {
     var body: some View {
         HStack(spacing: 6) {
             Button {
-                if group.id == 0 || record.isExcludedFromPicking || record.hasYellowFlag { model.keep(record) }
+                if group.id == 0 || group.isReviewBatch || record.isExcludedFromPicking || record.hasYellowFlag { model.keep(record) }
                 else { model.setWinner(record) }
             } label: {
-                Label(group.id == 0 || record.isExcludedFromPicking || record.hasYellowFlag ? "保留" : "最佳", systemImage: "checkmark.circle.fill")
+                Label(group.id == 0 || group.isReviewBatch || record.isExcludedFromPicking || record.hasYellowFlag ? "保留" : "最佳", systemImage: "checkmark.circle.fill")
             }
-            .disabled((group.id == 0 || record.isExcludedFromPicking || record.hasYellowFlag) ? record.isUserKept : record === group.winner)
+            .disabled((group.id == 0 || group.isReviewBatch || record.isExcludedFromPicking || record.hasYellowFlag) ? record.isUserKept : (record === group.winner || record.isUserWinner))
 
             Button {
                 model.setExcluded(record, excluded: !record.isUserExcluded)

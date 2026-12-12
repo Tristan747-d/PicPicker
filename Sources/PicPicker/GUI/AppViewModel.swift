@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import QuickLookUI
+import SwiftUI
 
 /// SwiftUI 层对 `AppModel` 的观察适配。
 ///
@@ -9,6 +10,12 @@ import QuickLookUI
 /// 避免给后端加回调，也不会让 TUI 与 GUI 各自维护一份状态。
 @MainActor
 final class AppViewModel: ObservableObject {
+    private struct ExclusionUndoEntry {
+        let record: ImageRecord
+        let wasExcluded: Bool
+        let previousGroupID: Int?
+    }
+
     struct Configuration {
         var threshold: Double = 0.28
         var preferRaw = false
@@ -24,6 +31,12 @@ final class AppViewModel: ObservableObject {
     @Published var selectedGroupID: Int?
     /// 鼠标悬停的照片；右侧 EXIF 栏跟随它实时变化。
     @Published var hoveredRecord: ImageRecord?
+    /// 点击或悬停后，供键盘快捷键稳定操作的照片。
+    @Published var focusedRecord: ImageRecord?
+    @Published private(set) var dissolvedRecordIDs: Set<ObjectIdentifier> = []
+    @Published var autoAdvanceEnabled: Bool = UserDefaults.standard.object(forKey: "PicPicker.autoAdvanceAfterGroup") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoAdvanceEnabled, forKey: "PicPicker.autoAdvanceAfterGroup") }
+    }
     @Published var configuration: Configuration
     @Published var showInspector = true
     @Published var showApplyConfirmation = false
@@ -34,6 +47,8 @@ final class AppViewModel: ObservableObject {
     private let model: AppModel
     private var ticker: AnyCancellable?
     private var lastSignature = ""
+    private var exclusionUndoStack: [ExclusionUndoEntry] = []
+    private var exclusionDissolveTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private let quickLookSource = QuickLookPreviewSource()
 
     init() {
@@ -107,8 +122,12 @@ final class AppViewModel: ObservableObject {
     }
 
     func open(folder url: URL) {
+        exclusionDissolveTasks.values.forEach { $0.cancel() }
+        exclusionDissolveTasks.removeAll()
+        dissolvedRecordIDs.removeAll()
         folder = url
         selectedGroupID = nil
+        exclusionUndoStack.removeAll()
         configuration.threshold = max(0.10, min(0.60, configuration.threshold))
         model.groupingProfile = .default
         model.setThreshold(configuration.threshold)
@@ -145,19 +164,38 @@ final class AppViewModel: ObservableObject {
 
         // 第 0 组集中展示红/黄标照片；从常规重复组中剔除，避免同一照片重复出现，
         // 也避免仅因剩下一张未标记照片而继续显示一个“重复组”。
-        let duplicateGroups = snapshot.groups.compactMap { group -> PhotoGroup? in
+        let duplicateGroups = snapshot.baseGroups.compactMap { group -> PhotoGroup? in
             let members = group.records.filter { !flaggedIDs.contains(ObjectIdentifier($0)) }
-            guard members.count > 1 else { return nil }
-            let pinned = members.filter(\.isUserWinner)
-            let candidates = pinned.isEmpty ? members : pinned
-            let winner = candidates.max { $0.score < $1.score } ?? members[0]
-            return PhotoGroup(id: group.id, records: members, winner: winner)
+            let eligible = members.filter { !$0.isUserExcluded }
+            let pinned = eligible.filter(\.isUserWinner)
+            let candidates = pinned.isEmpty ? eligible : pinned
+            guard let winner = candidates.max(by: { $0.score < $1.score }) ?? members.first else {
+                return nil
+            }
+            var display = PhotoGroup(id: group.id, records: members, winner: winner)
+            display.layoutOrder = group.layoutOrder
+            return display
         }
 
-        guard !flagged.isEmpty else { return duplicateGroups }
+        var groupedIDs = Set(duplicateGroups.flatMap { group in group.records.map(ObjectIdentifier.init) })
+        let flaggedPhotoIDs = Set(flagged.map(ObjectIdentifier.init))
+        groupedIDs.formUnion(flaggedPhotoIDs)
+        let ungrouped = snapshot.records.filter {
+            !$0.isCompanion && $0.isAnalyzed
+                && !groupedIDs.contains(ObjectIdentifier($0))
+        }
+        let reviewBatches = stride(from: 0, to: ungrouped.count, by: 4).map { offset -> PhotoGroup in
+            let members = Array(ungrouped[offset..<min(offset + 4, ungrouped.count)])
+            let winner = members.max(by: { $0.score < $1.score }) ?? members[0]
+            var batch = PhotoGroup(id: -100 - offset / 4, records: members, winner: winner)
+            batch.isReviewBatch = true
+            return batch
+        }
+
+        guard !flagged.isEmpty else { return duplicateGroups + reviewBatches }
         let winner = flagged.max { $0.score < $1.score } ?? flagged[0]
         let priorityGroup = PhotoGroup(id: 0, records: flagged, winner: winner)
-        return [priorityGroup] + duplicateGroups
+        return [priorityGroup] + duplicateGroups + reviewBatches
     }
 
     var selectedGroup: PhotoGroup? {
@@ -166,34 +204,153 @@ final class AppViewModel: ObservableObject {
     }
 
     func select(group: PhotoGroup) {
-        selectedGroupID = group.id
+        withAnimation(.snappy(duration: 0.32)) {
+            selectedGroupID = group.id
+            hoveredRecord = nil
+            focusedRecord = nil
+        }
     }
 
     func selectAdjacentGroup(_ offset: Int) {
         guard let index = groups.firstIndex(where: { $0.id == selectedGroupID }) else { return }
         let next = min(groups.count - 1, max(0, index + offset))
         guard next != index else { return }
-        selectedGroupID = groups[next].id
-        hoveredRecord = nil
+        withAnimation(.snappy(duration: 0.32)) {
+            selectedGroupID = groups[next].id
+            hoveredRecord = nil
+            focusedRecord = nil
+        }
     }
 
-    func keep(_ record: ImageRecord) {
-        model.keep(record)
-        refresh()
+    func focus(_ record: ImageRecord) {
+        focusedRecord = record
+    }
+
+    var keyboardTargetRecord: ImageRecord? {
+        guard let group = selectedGroup else { return nil }
+        if let hoveredRecord, group.records.contains(where: { $0 === hoveredRecord }) {
+            return hoveredRecord
+        }
+        guard let focusedRecord, group.records.contains(where: { $0 === focusedRecord }) else { return nil }
+        return focusedRecord
+    }
+
+    func keep(_ record: ImageRecord, additive: Bool = false) {
+        clearDissolveState(for: record)
+        withAnimation(.easeInOut(duration: 0.52)) {
+            model.keep(record, additive: additive)
+            refresh()
+        }
     }
 
     func preview(_ record: ImageRecord) {
         quickLookSource.show(record.url)
     }
 
-    func setWinner(_ record: ImageRecord) {
-        model.setWinner(record)
-        refresh()
+    func setWinner(_ record: ImageRecord, additive: Bool = false) {
+        clearDissolveState(for: record)
+        withAnimation(.easeInOut(duration: 0.52)) {
+            model.setWinner(record, additive: additive)
+            refresh()
+        }
+    }
+
+    private func clearDissolveState(for record: ImageRecord) {
+        let recordID = ObjectIdentifier(record)
+        exclusionDissolveTasks[recordID]?.cancel()
+        exclusionDissolveTasks[recordID] = nil
+        dissolvedRecordIDs.remove(recordID)
     }
 
     func setExcluded(_ record: ImageRecord, excluded: Bool) {
-        model.setExcluded(record, excluded: excluded)
-        refresh()
+        applyExclusion(record, excluded: excluded, autoAdvance: false)
+    }
+
+    private func applyExclusion(_ record: ImageRecord, excluded: Bool, autoAdvance: Bool) {
+        guard record.isUserExcluded != excluded else { return }
+        let recordID = ObjectIdentifier(record)
+        exclusionDissolveTasks[recordID]?.cancel()
+        exclusionDissolveTasks[recordID] = nil
+        exclusionUndoStack.append(ExclusionUndoEntry(
+            record: record,
+            wasExcluded: record.isUserExcluded,
+            previousGroupID: selectedGroupID
+        ))
+
+        if !excluded {
+            withAnimation(.easeInOut(duration: 0.52)) {
+                dissolvedRecordIDs.remove(recordID)
+                model.setExcluded(record, excluded: false)
+                refresh()
+            }
+            return
+        }
+
+        let group = selectedGroup
+        let groupIndex = group.flatMap { selected in groups.firstIndex { $0.id == selected.id } }
+        let nextGroupID = groupIndex.flatMap { index in
+            groups.indices.contains(index + 1) ? groups[index + 1].id : nil
+        }
+        let previousGroupID = selectedGroupID
+        dissolvedRecordIDs.remove(recordID)
+        withAnimation(.easeInOut(duration: 0.28)) {
+            model.setExcluded(record, excluded: excluded)
+            refresh()
+        }
+
+        let task = Task { [weak self, weak record] in
+            do { try await Task.sleep(nanoseconds: 800_000_000) } catch { return }
+            guard let self, let record, record.isUserExcluded else { return }
+            withAnimation(.easeInOut(duration: 0.52)) {
+                _ = self.dissolvedRecordIDs.insert(recordID)
+            }
+            do { try await Task.sleep(nanoseconds: 520_000_000) } catch { return }
+            guard autoAdvance, self.autoAdvanceEnabled,
+                  self.selectedGroupID == previousGroupID,
+                  let group else { return }
+            let groupIsComplete = group.records.allSatisfy { item in
+                item.isCompanion || item.isUserExcluded || item.isUserKept || item.isUserWinner
+                    || (group.id != 0 && item === group.winner)
+            }
+            let nextID = groupIsComplete ? nextGroupID : nil
+            guard let nextID, self.groups.contains(where: { $0.id == nextID }) else { return }
+            withAnimation(.snappy(duration: 0.32)) {
+                self.selectedGroupID = nextID
+                self.hoveredRecord = nil
+                self.focusedRecord = nil
+            }
+        }
+        exclusionDissolveTasks[recordID] = task
+    }
+
+    func undoLastPhotoExclusion() {
+        guard let entry = exclusionUndoStack.popLast() else { return }
+        let recordID = ObjectIdentifier(entry.record)
+        exclusionDissolveTasks[recordID]?.cancel()
+        exclusionDissolveTasks[recordID] = nil
+        withAnimation(.easeInOut(duration: 0.62)) {
+            dissolvedRecordIDs.remove(recordID)
+            model.setExcluded(entry.record, excluded: entry.wasExcluded)
+            refresh()
+            if let group = groups.first(where: { group in
+                group.records.contains { $0 === entry.record }
+            }) {
+                selectedGroupID = group.id
+            } else if let previousGroupID = entry.previousGroupID,
+                      groups.contains(where: { $0.id == previousGroupID }) {
+                selectedGroupID = previousGroupID
+            }
+            hoveredRecord = nil
+            focusedRecord = nil
+        }
+    }
+
+    func excludeAndAdvance(_ record: ImageRecord) {
+        applyExclusion(record, excluded: true, autoAdvance: true)
+    }
+
+    func isPhotoDissolved(_ record: ImageRecord) -> Bool {
+        dissolvedRecordIDs.contains(ObjectIdentifier(record))
     }
 
     func skip(group: PhotoGroup) {
@@ -202,6 +359,9 @@ final class AppViewModel: ObservableObject {
     }
 
     func resetManualSelections() {
+        exclusionDissolveTasks.values.forEach { $0.cancel() }
+        exclusionDissolveTasks.removeAll()
+        dissolvedRecordIDs.removeAll()
         model.resetManualSelections()
         refresh()
     }
@@ -225,28 +385,50 @@ final class AppViewModel: ObservableObject {
     }
 
     var unapprovedPhotoCount: Int {
-        let green = Set(groups.map { ObjectIdentifier($0.winner) })
-        let nonGreen = snapshot.records.filter { record in
-            guard !record.isCompanion else {
-                return record.companionOf.map { !green.contains(ObjectIdentifier($0)) } ?? true
-            }
-            return !record.isUserKept && !record.isUserWinner
-                && !green.contains(ObjectIdentifier(record))
+        deletionCandidates.filter { FileManager.default.fileExists(atPath: $0.url.path) }.count
+    }
+
+    var passedPhotoCount: Int {
+        var passed = Set(groups
+            .filter { $0.id != 0 }
+            .reduce(into: Set<ObjectIdentifier>()) { result, group in
+                guard !group.winner.isUserExcluded else { return }
+                result.insert(ObjectIdentifier(group.winner))
+            })
+        snapshot.records
+            .filter { !$0.isCompanion && ($0.isUserKept || $0.isUserWinner) }
+            .forEach { passed.insert(ObjectIdentifier($0)) }
+        return passed.count
+    }
+
+    /// 清理范围严格限定为未手动保留的红/黄标和重复组内非最佳照片。
+    /// 无重复且未标记的单张照片不参与删除。
+    private var deletionCandidates: [ImageRecord] {
+        let duplicateBestByID = Dictionary(
+            uniqueKeysWithValues: groups
+                .filter { $0.id != 0 && !$0.isReviewBatch }
+                .flatMap { group in group.records.map { (ObjectIdentifier($0), ObjectIdentifier($0) == ObjectIdentifier(group.winner)) } }
+        )
+        return snapshot.records.filter { record in
+            guard !record.isCompanion else { return false }
+            if record.isUserKept || record.isUserWinner { return false }
+            if record.isUserExcluded || record.isExcludedFromPicking || record.isDeadWhite
+                || record.isDeadBlack || record.hasYellowFlag { return true }
+            if let isBest = duplicateBestByID[ObjectIdentifier(record)] { return !isBest }
+            return false
         }
-        return nonGreen.filter { FileManager.default.fileExists(atPath: $0.url.path) }.count
     }
 
     func trashUnapprovedPhotos() {
         guard !isTrashing else { return }
-        let green = Set(groups.map { ObjectIdentifier($0.winner) })
-        let candidates = snapshot.records.filter { record in
-            guard !record.isCompanion else {
-                return record.companionOf.map { !green.contains(ObjectIdentifier($0)) } ?? true
-            }
-            return !record.isUserKept && !record.isUserWinner
-                && !green.contains(ObjectIdentifier(record))
+        let candidates = deletionCandidates
+        let candidateIDs = Set(candidates.map(ObjectIdentifier.init))
+        let urls = snapshot.records.compactMap { record -> URL? in
+            let isCandidate = record.isCompanion
+                ? record.companionOf.map { candidateIDs.contains(ObjectIdentifier($0)) } ?? false
+                : candidateIDs.contains(ObjectIdentifier(record))
+            return isCandidate && FileManager.default.fileExists(atPath: record.url.path) ? record.url : nil
         }
-        let urls = candidates.map(\.url).filter { FileManager.default.fileExists(atPath: $0.path) }
         guard !urls.isEmpty else {
             trashResultMessage = "没有需要移入废纸篓的照片。"
             return

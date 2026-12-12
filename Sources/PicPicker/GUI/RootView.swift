@@ -47,19 +47,23 @@ struct RootView: View {
                 } label: {
                     Label("试运行", systemImage: "doc.text.magnifyingglass")
                 }
-                .disabled(!canApply)
+                .disabled(model.snapshot.stage != .reviewing || model.isTrashing)
                 .help("只生成计划，不修改任何文件")
 
                 Button {
                     model.showApplyConfirmation = true
                 } label: {
-                    Label("移入废纸篓", systemImage: "checkmark.circle.fill")
+                    Label("Approval", systemImage: "checkmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(Color.green.opacity(canApply ? 1 : 0.38)))
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.green)
+                .buttonStyle(.plain)
                 .disabled(!canApply)
                 .keyboardShortcut(.return, modifiers: [.command])
-                .help("把未设为最优或保留的照片移入废纸篓")
+                .help("清理未保留的红/黄标照片与重复组内非最佳照片")
             }
         }
         .confirmationDialog(
@@ -96,7 +100,7 @@ struct RootView: View {
     }
 
     private var trashSummary: String {
-        "将把未标为绿色（未设为最优或保留）的 \(model.unapprovedPhotoCount) 张照片移入 macOS 废纸篓。此操作不写入 Finder 标签，也不执行重命名。"
+        "将把未手动保留的红/黄标照片，以及重复组内非最佳照片移入 macOS 废纸篓。无重复且未标记的照片会保留。此操作不写入 Finder 标签，也不执行重命名。"
     }
 }
 
@@ -113,7 +117,7 @@ struct WelcomeView: View {
                     .font(.system(size: 54, weight: .light))
                     .foregroundStyle(.tint)
 
-                Text("Picpicker选片 V6")
+                Text("Picpicker选片 V6.5")
                     .font(.system(size: 30, weight: .semibold, design: .rounded))
 
                 Text("本地识别重复与连拍，挑出每组最佳照片，按组重命名并打 Finder 标签")
@@ -211,6 +215,12 @@ struct ReviewView: View {
         keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak model] event in
             guard let model,
                   model.snapshot.stage == .reviewing || model.snapshot.stage == .finished else { return event }
+            if event.modifierFlags.contains(.command),
+               event.charactersIgnoringModifiers?.lowercased() == "z",
+               !(event.window is QLPreviewPanel) {
+                model.undoLastPhotoExclusion()
+                return nil
+            }
             guard event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
                   !(event.window is QLPreviewPanel) else { return event }
 
@@ -222,7 +232,7 @@ struct ReviewView: View {
                 model.selectAdjacentGroup(1)
                 return nil
             case 49:
-                guard let record = model.hoveredRecord else { return event }
+                guard let record = model.keyboardTargetRecord else { return event }
                 model.preview(record)
                 return nil
             default:
@@ -230,14 +240,23 @@ struct ReviewView: View {
             }
 
             guard let key = event.charactersIgnoringModifiers?.lowercased(),
-                  let record = model.hoveredRecord else { return event }
+                  let record = model.keyboardTargetRecord else { return event }
             if key == "p" {
-                if model.selectedGroup?.id == 0 || record.isExcludedFromPicking || record.hasYellowFlag { model.keep(record) }
-                else { model.setWinner(record) }
+                let additive = event.modifierFlags.contains(.shift)
+                if model.selectedGroup?.id == 0 || model.selectedGroup?.isReviewBatch == true
+                    || record.isExcludedFromPicking || record.hasYellowFlag {
+                    model.keep(record, additive: additive)
+                } else {
+                    model.setWinner(record, additive: additive)
+                }
                 return nil
             }
             if key == "x" {
-                model.setExcluded(record, excluded: !record.isUserExcluded)
+                if record.isUserExcluded {
+                    model.setExcluded(record, excluded: false)
+                } else {
+                    model.excludeAndAdvance(record)
+                }
                 return nil
             }
             return event
@@ -444,9 +463,12 @@ struct StageBanner: View {
 
                 if model.snapshot.stage == .reviewing || model.snapshot.stage == .finished {
                     let summary = model.snapshot.summary
-                    HStack(spacing: 14) {
+                    HStack(spacing: 10) {
                         StatChip(title: "照片", value: "\(summary.analyzed)", tint: .secondary)
-                        StatChip(title: "重复组", value: "\(model.groups.filter { $0.id != 0 }.count)", tint: .accentColor)
+                        StatChip(title: "重复组", value: "\(model.groups.filter { $0.id != 0 && !$0.isReviewBatch }.count)", tint: .accentColor)
+                        StatChip(title: "批量", value: "\(model.groups.filter(\.isReviewBatch).count)", tint: .purple)
+                        StatChip(title: "通过", value: "\(model.passedPhotoCount)", tint: .green)
+                        StatChip(title: "删除", value: "\(model.unapprovedPhotoCount)", tint: .red)
                         StatChip(title: "红标", value: "\(summary.redFlagged)", tint: .red)
                         StatChip(title: "黄标", value: "\(summary.yellowFlagged)", tint: .orange)
                         StatChip(title: "虚焦", value: "\(summary.blurry)", tint: .brown)
@@ -511,10 +533,12 @@ struct StatChip: View {
                 .font(.system(size: 28, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(tint)
+                .contentTransition(.numericText())
             Text(title)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
+        .animation(.snappy(duration: 0.32), value: value)
     }
 }
 
@@ -529,11 +553,14 @@ struct GroupStrip: View {
 
     private var displayedGroupNumber: Int {
         guard group.id != 0, let index else { return 0 }
-        return model.groups[..<index].filter { $0.id != 0 }.count + 1
+        if group.isReviewBatch {
+            return model.groups[..<index].filter(\.isReviewBatch).count
+        }
+        return model.groups[..<index].filter { $0.id != 0 && !$0.isReviewBatch }.count + 1
     }
 
     private var duplicateGroupCount: Int {
-        model.groups.filter { $0.id != 0 }.count
+        model.groups.filter { $0.id != 0 && !$0.isReviewBatch }.count
     }
 
     var body: some View {
@@ -548,8 +575,17 @@ struct GroupStrip: View {
             .help("上一组")
 
             HStack(spacing: 7) {
-                Text(group.id == 0 ? "第 0 组" : "第 \(displayedGroupNumber) / \(duplicateGroupCount) 组")
+                Text(group.id == 0 ? "第 0 组" : (group.isReviewBatch ? "批量 \(displayedGroupNumber + 1) / \(model.groups.filter(\.isReviewBatch).count)" : "第 \(displayedGroupNumber) / \(duplicateGroupCount) 组"))
                     .font(.system(size: 18, weight: .semibold, design: .rounded).monospacedDigit())
+                    .contentTransition(.numericText())
+                if group.isReviewBatch {
+                    Label("无重复", systemImage: "checkmark.shield")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.green.opacity(0.16), in: Capsule())
+                        .foregroundStyle(.green)
+                }
                 Text("\(group.records.count) 张")
                     .font(.system(size: 15, weight: .medium, design: .rounded))
                     .foregroundStyle(.secondary)
@@ -572,6 +608,12 @@ struct GroupStrip: View {
             .disabled((index ?? 0) >= model.groups.count - 1)
             .help("下一组")
 
+            Toggle("自动前进", isOn: $model.autoAdvanceEnabled)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.caption)
+                .help("本组照片全部保留或排除后，自动进入下一组")
+
             if group.id == 0 {
                 Label("红黄标优先", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption.weight(.medium))
@@ -592,6 +634,7 @@ struct GroupStrip: View {
         }
         .padding(.horizontal, 20)
         .padding(.bottom, 8)
+        .animation(.snappy(duration: 0.32), value: model.selectedGroupID)
         .overlay(alignment: .bottom) { Divider() }
     }
 
