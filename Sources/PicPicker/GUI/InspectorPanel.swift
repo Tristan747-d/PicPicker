@@ -58,11 +58,6 @@ struct InspectorPanel: View {
 
                         HStack(spacing: 6) {
                             Button {
-                                model.revealInFinder(record)
-                            } label: {
-                                Label("Finder", systemImage: "folder")
-                            }
-                            Button {
                                 model.open(record)
                             } label: {
                                 Label("打开", systemImage: "arrow.up.forward.app")

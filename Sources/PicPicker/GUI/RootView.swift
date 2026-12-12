@@ -33,10 +33,6 @@ struct RootView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
-                if model.snapshot.stage == .reviewing || model.snapshot.stage == .finished {
-                    ThresholdControl()
-                }
-
                 if isBusy {
                     Button {
                         model.cancel()
@@ -59,17 +55,11 @@ struct RootView: View {
                 } label: {
                     Label("移入废纸篓", systemImage: "checkmark.circle.fill")
                 }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
                 .disabled(!canApply)
                 .keyboardShortcut(.return, modifiers: [.command])
                 .help("把未设为最优或保留的照片移入废纸篓")
-
-                Button {
-                    model.undo()
-                } label: {
-                    Label("撤销", systemImage: "arrow.uturn.backward")
-                }
-                .disabled(model.snapshot.stage != .finished)
-                .help("撤销上一次重命名与 Finder 标签")
             }
         }
         .confirmationDialog(
@@ -199,15 +189,12 @@ struct ReviewView: View {
                     }
                 }
             } else {
-                ProgressView(value: progressFraction) {
-                    Text(model.snapshot.progressNote.isEmpty ? "处理中…" : model.snapshot.progressNote)
-                } currentValueLabel: {
-                    Text(progressLabel)
-                        .monospacedDigit()
-                }
-                .progressViewStyle(.linear)
-                .padding(48)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                AnalysisProgressCard(
+                    stage: model.snapshot.stage,
+                    note: model.snapshot.progressNote,
+                    fraction: progressFraction,
+                    detail: progressLabel
+                )
             }
         }
         .safeAreaInset(edge: .bottom) {
@@ -279,6 +266,155 @@ struct ReviewView: View {
             return "\(snapshot.completed)/\(snapshot.total)  \(snapshot.currentName)"
         }
         return snapshot.currentName
+    }
+}
+
+private struct AnalysisProgressCard: View {
+    let stage: Stage
+    let note: String
+    let fraction: Double
+    let detail: String
+
+    @State private var sweep = false
+    @State private var glow = false
+
+    private var stageIndex: Int {
+        switch stage {
+        case .scanning: 0
+        case .analyzing: 1
+        case .grouping: 2
+        default: 1
+        }
+    }
+
+    private var title: String {
+        switch stage {
+        case .scanning: "正在整理照片"
+        case .analyzing: "正在检查画面"
+        case .grouping: "正在比较相似度"
+        case .applying: "正在整理文件"
+        default: "正在处理"
+        }
+    }
+
+    private var symbol: String {
+        switch stage {
+        case .scanning: "folder.badge.magnifyingglass"
+        case .analyzing: "viewfinder"
+        case .grouping: "square.stack.3d.up"
+        case .applying: "arrow.trash"
+        default: "sparkles"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            HStack(spacing: 18) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(Color.accentColor.opacity(glow ? 0.2 : 0.1))
+                        .frame(width: 68, height: 68)
+                        .scaleEffect(glow ? 1 : 0.92)
+                    Image(systemName: symbol)
+                        .font(.system(size: 30, weight: .medium))
+                        .foregroundStyle(Color.accentColor.gradient)
+                        .symbolEffect(.pulse, options: .repeating)
+                }
+                .animation(.easeInOut(duration: 1.25).repeatForever(autoreverses: true), value: glow)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(title)
+                        .font(.title2.weight(.semibold))
+                    Text(note.isEmpty ? "正在准备…" : note)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .contentTransition(.numericText())
+                }
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 0) {
+                phase("扫描", index: 0)
+                phaseConnector(active: stageIndex >= 1)
+                phase("识别", index: 1)
+                phaseConnector(active: stageIndex >= 2)
+                phase("分组", index: 2)
+            }
+
+            VStack(spacing: 10) {
+                GeometryReader { geometry in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.primary.opacity(0.08))
+                        if fraction > 0 {
+                            Capsule()
+                                .fill(LinearGradient(colors: [.accentColor.opacity(0.65), .accentColor], startPoint: .leading, endPoint: .trailing))
+                                .frame(width: max(10, geometry.size.width * fraction))
+                                .animation(.easeInOut(duration: 0.35), value: fraction)
+                        } else {
+                            Capsule()
+                                .fill(LinearGradient(colors: [.accentColor.opacity(0), .accentColor, .accentColor.opacity(0)], startPoint: .leading, endPoint: .trailing))
+                                .frame(width: 110)
+                                .offset(x: sweep ? geometry.size.width : -110)
+                                .animation(.linear(duration: 1.6).repeatForever(autoreverses: false), value: sweep)
+                        }
+                    }
+                }
+                .frame(height: 7)
+                .clipShape(Capsule())
+
+                HStack {
+                    Text(detail.isEmpty ? "请稍候" : detail)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 12)
+                    if fraction > 0 {
+                        Text("\(Int(fraction * 100))%")
+                            .monospacedDigit()
+                            .foregroundStyle(.primary)
+                    } else {
+                        Text("处理中")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(28)
+        .frame(maxWidth: 580)
+        .background {
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .fill(.regularMaterial)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                }
+        }
+        .shadow(color: .black.opacity(0.12), radius: 28, y: 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            sweep = true
+            glow = true
+        }
+    }
+
+    private func phase(_ title: String, index: Int) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: index < stageIndex ? "checkmark.circle.fill" : (index == stageIndex ? "circle.inset.filled" : "circle"))
+                .font(.system(size: 13, weight: .medium))
+            Text(title)
+                .font(.caption.weight(index == stageIndex ? .semibold : .regular))
+        }
+        .foregroundStyle(index <= stageIndex ? Color.accentColor : Color.secondary.opacity(0.65))
+        .fixedSize()
+    }
+
+    private func phaseConnector(active: Bool) -> some View {
+        Rectangle()
+            .fill(active ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.1))
+            .frame(height: 1)
+            .padding(.horizontal, 10)
     }
 }
 

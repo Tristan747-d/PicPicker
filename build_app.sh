@@ -5,8 +5,8 @@ cd "$(dirname "$0")"
 
 APP_NAME="PicPicker"
 BUNDLE_ID="com.tristan.picpicker"
-VERSION="6.0"
-BUILD_NUMBER="6"
+VERSION="6.1"
+BUILD_NUMBER="7"
 
 echo "==> 编译 release"
 swift build -c release
@@ -17,14 +17,25 @@ APP_DIR="$BUILD_DIR/$APP_NAME.app"
 CONTENTS="$APP_DIR/Contents"
 MACOS="$CONTENTS/MacOS"
 RESOURCES="$CONTENTS/Resources"
+PLUGINS="$CONTENTS/PlugIns"
+FINDER_EXT="$PLUGINS/PicPickerFinderSync.appex"
+FINDER_EXT_MACOS="$FINDER_EXT/Contents/MacOS"
 
-mkdir -p "$MACOS" "$RESOURCES"
+mkdir -p "$MACOS" "$RESOURCES" "$FINDER_EXT_MACOS"
 
 echo "==> 复制可执行文件"
 TEMP_BIN="$MACOS/.$APP_NAME.new.$$"
 cp "$BIN_PATH/picpicker" "$TEMP_BIN"
 chmod +x "$TEMP_BIN"
 mv -f "$TEMP_BIN" "$MACOS/$APP_NAME"
+
+echo "==> 编译 Finder 文件夹右键扩展"
+swiftc -parse-as-library -module-name PicPickerFinderSync \
+  -framework AppKit -framework FinderSync \
+  -Xlinker -e -Xlinker _NSExtensionMain \
+  Sources/PicPickerFinderSync/FinderSyncExt.swift \
+  -o "$FINDER_EXT_MACOS/PicPickerFinderSync"
+chmod +x "$FINDER_EXT_MACOS/PicPickerFinderSync"
 
 echo "==> 生成图标"
 ICONSET="$BUILD_DIR/AppIcon.iconset"
@@ -55,13 +66,49 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <key>NSSupportsAutomaticTermination</key><true/>
     <key>NSHumanReadableCopyright</key><string>PicPicker</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key><string>com.tristan.picpicker.open-folder</string>
+            <key>CFBundleURLSchemes</key><array><string>picpicker</string></array>
+        </dict>
+    </array>
+</dict>
+</plist>
+PLIST
+
+echo "==> 写入 Finder 扩展 Info.plist"
+cat > "$FINDER_EXT/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+    <key>CFBundleExecutable</key><string>PicPickerFinderSync</string>
+    <key>CFBundleIdentifier</key><string>com.tristan.picpicker.finder-sync</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>PicPicker Finder Sync</string>
+    <key>CFBundlePackageType</key><string>XPC!</string>
+    <key>CFBundleShortVersionString</key><string>$VERSION</string>
+    <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>
+    <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>NSExtension</key>
+    <dict>
+        <key>NSExtensionAttributes</key><dict/>
+        <key>NSExtensionPointIdentifier</key><string>com.apple.FinderSync</string>
+    <key>NSExtensionPrincipalClass</key><string>PicPickerFinderSync.FinderSyncExt</string>
+    </dict>
 </dict>
 </plist>
 PLIST
 
 echo "==> 签名（ad-hoc）"
-codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || \
-  echo "    签名失败，App 仍可在本机运行"
+/usr/bin/xattr -cr "$FINDER_EXT"
+codesign --force --sign - --entitlements Sources/PicPickerFinderSync/Entitlements.plist \
+  "$FINDER_EXT" >/dev/null 2>&1
+/usr/bin/xattr -cr "$APP_DIR"
+codesign --force --sign - "$APP_DIR" >/dev/null 2>&1 || \
+  echo "    主应用签名失败，Finder 扩展可能无法加载"
 
 echo "==> 注册到 Launch Services"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
@@ -75,13 +122,22 @@ if [ "${PICPICKER_INSTALL_APP:-1}" = "1" ]; then
   TARGET="$INSTALL_DIR/$APP_NAME.app"
   STAGE="$INSTALL_DIR/.$APP_NAME.stage.$$"
   /usr/bin/ditto "$APP_DIR" "$STAGE"
+  /usr/bin/xattr -cr "$STAGE"
+  codesign --force --sign - --entitlements Sources/PicPickerFinderSync/Entitlements.plist \
+    "$STAGE/Contents/PlugIns/PicPickerFinderSync.appex" >/dev/null 2>&1
+  codesign --force --sign - "$STAGE" >/dev/null 2>&1
+  codesign --verify --deep --strict "$STAGE"
   if [ -e "$TARGET" ]; then
     /bin/mv "$TARGET" "$INSTALL_DIR/.$APP_NAME.old.$$"
     /bin/rm -rf "$INSTALL_DIR/.$APP_NAME.old.$$"
   fi
   /bin/mv "$STAGE" "$TARGET"
+  /usr/bin/xattr -cr "$TARGET"
+  codesign --verify --deep --strict "$TARGET"
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
     -f "$TARGET" >/dev/null 2>&1 || true
+  /usr/bin/pluginkit -a "$TARGET/Contents/PlugIns/PicPickerFinderSync.appex" || true
+  /usr/bin/pluginkit -e use -i com.tristan.picpicker.finder-sync || true
   echo "已安装到 $TARGET"
 else
   echo "已跳过安装（设置 PICPICKER_INSTALL_APP=1 可安装到 ~/Applications）"

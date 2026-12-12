@@ -1,6 +1,8 @@
-# PicPicker · Vision 智能选片
+# PicPicker V6 · macOS 图形化智能选片
 
-一个 macOS 终端 TUI 程序：递归扫描一个文件夹（含所有子文件夹）里的照片，用 **Apple Vision** 找出内容重复/连拍的照片并分组，在每组里挑出最好的一张（美观、曝光、对焦、人像质量），把整组按 `组号-原文件名` 重命名，并给最佳照片打上 Finder **绿色标签**。
+PicPicker 是一个原生 macOS 选片工具。V6 提供图形审阅界面：递归扫描照片文件夹，用 **Apple Vision** 找出重复照片和连拍并分组，按画面质量给出建议；你可以逐组审阅、查看相机 EXIF，并决定保留或排除照片。全部推理在本机完成，照片不会上传。
+
+V6 同时保留原有命令行与终端界面（TUI），适合脚本和批处理。GUI 与 CLI 共用扫描、识别、相似度分组和评分后端，但文件整理操作有所不同，见下方「安全与文件操作」。
 
 选片之前先做预处理：
 
@@ -10,12 +12,41 @@
 
 全部推理在本地完成，照片不会上传。
 
-## V6 更新
+## V6 图形界面
 
-- **原生 macOS 审阅界面**：按组自适应排列照片，显示相机肩屏式 EXIF 信息，并提供空格预览、P 保留、X 排除和方向键切组。
-- **红黄标优先审阅**：第 0 组集中显示红黄标照片，不在普通重复组重复出现。
-- **Approval 直接清理**：对勾操作经二次确认后，将未设为最优/保留的照片及其配对文件移入 macOS 废纸篓，不写 Finder 标签或重命名。
-- **应用标题与版本号更新为 V6**。
+- **原生 macOS App**：顶部工具栏打开文件夹并重新扫描；启动后直接进入照片文件夹选择页。
+- **按组自适应审阅**：一页查看当前组；根据照片数量和横竖比例自动排布缩略图。少于 6 张时完整显示在一屏，大组可滚动查看。
+- **清晰状态标记**：红标、黄标优先汇总在第 0 组，不再额外拆成独立重复组；建议保留、排除、红/黄标状态通过照片框线与文字提示呈现。
+- **相机肩屏式 EXIF**：悬停照片即可查看相机、镜头、快门、光圈、ISO、曝光补偿、闪光、白平衡、尺寸、格式和拍摄时间；缺失字段不伪造数据。
+- **快捷审阅**：鼠标悬停后按空格调起 macOS Quick Look；`P` 保留/设为最佳，`X` 排除当前单张，左右方向键切换重复组。
+- **Approval 清理**：绿色对勾操作会先二次确认，再把未设为最优或手动保留的照片及配对文件移入 macOS 废纸篓。GUI 清理不重命名、不写 Finder 标签。
+- **Finder 文件夹菜单**：Finder 中对文件夹右键选择「在 PicPicker 中打开」，直接启动 V6 并审阅该文件夹。通过 Finder Sync 扩展提供，仅对文件夹显示。
+- **进度动画**：扫描、识别和分组阶段显示当前工作、动态进度和阶段指示。
+
+### 安装图形版
+
+从 [GitHub Releases](https://github.com/Tristan747-d/PicPicker/releases) 下载 macOS App 压缩包，解压后将 `PicPicker.app` 放入「应用程序」或 `~/Applications`。也可在本机源码目录构建并安装：
+
+```sh
+./build_app.sh
+open ~/Applications/PicPicker.app
+```
+
+要求 macOS 15 或更新版本。首次使用 Finder 右键菜单时，如系统尚未加载扩展，可注销并重新登录，或在系统设置的登录项与扩展中启用 PicPicker Finder Sync。
+
+Release 压缩包使用本机 ad-hoc 签名，尚未使用 Developer ID 公证。首次打开若被 Gatekeeper 拦截，请在「系统设置 → 隐私与安全性」中允许打开，或在 Finder 中对 App 选择「打开」。
+
+### GUI 快捷键
+
+| 按键 | 作用 |
+| --- | --- |
+| `空格` | 预览悬停中的照片（Quick Look） |
+| `P` | 保留照片或设为当前组最佳 |
+| `X` | 排除/恢复当前单张照片 |
+| `←` `→` | 切换上一组/下一组 |
+| `⌘O` | 选择照片文件夹 |
+| `⌘R` | 重新扫描当前文件夹 |
+| `⌘Return` | 打开 Approval 二次确认 |
 
 ## V5 更新
 
@@ -145,7 +176,7 @@ picpicker --folder ~/Pictures/2026-11-11 --vlm http://127.0.0.1:8080 --vlm-model
 - 重命名只发生在每个文件**所在的子文件夹内**，跨子目录的内容重复会归入同一组，各自在本地改名；命名冲突按目录分别检测，不会覆盖已有文件。
 - 虚焦照片移动到 `<所在目录>/虚焦/<原文件名>`，保留相对目录结构，同名冲突自动加 `-2` 后缀；`虚焦/` 目录在后续扫描中跳过。
 
-## 工作流
+## 分析流程（GUI 与 CLI 共用）
 
 ```text
 选择文件夹
@@ -175,18 +206,21 @@ picpicker --folder ~/Pictures/2026-11-11 --vlm http://127.0.0.1:8080 --vlm-model
 相似度分组（指纹粗筛 + 像素复核 + 完全链接聚类）→ 每组内选优
    │
    ▼
-审阅（TUI 展示组、最佳、红/黄/绿标签计划，可调阈值）
-   │
-   ▼
-执行（可选试运行 --dry-run / --apply）
-   ├─ 每组按 组号-原文件名 重命名
-   ├─ 最佳照片打绿色标签
-   ├─ 红标 / 黄标写 Finder 标签
-   ├─ 虚焦照片移入 虚焦/
-   └─ 写入 .picpicker-undo.json（可撤销）
+审阅结果
+   ├─ GUI：原生照片网格、肩屏式 EXIF、Quick Look 与单张/组级审阅
+   └─ TUI：终端内审阅，可调阈值、试运行或执行批处理
 ```
 
 ## 运行
+
+GUI 与终端版分别构建：
+
+```sh
+./build_app.sh          # 构建并安装 ~/Applications/PicPicker.app，含 Finder Sync 扩展
+open ~/Applications/PicPicker.app
+```
+
+终端版：
 
 ```sh
 ./build.sh              # 编译 release，生成 ./picpicker，并安装到 ~/.local/bin
@@ -208,7 +242,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 然后 `source ~/.zshrc`。想安装到其他目录可以用 `PICPICKER_INSTALL_DIR=/usr/local/bin ./build.sh`（需要写权限）。
 
-## 交互
+## 终端界面（TUI）交互
 
 | 按键 | 作用 |
 | --- | --- |
@@ -331,7 +365,9 @@ picpicker --undo --folder ~/Pictures/2026-11-11
 
 ## 安全与撤销
 
-- 默认先展示分组结果，按 `Enter` 并确认后才修改文件；`d` 或 `--dry-run` 完全不改动文件。
+- **GUI Approval**：确认后只把未设为最优或手动保留的照片及配对文件移入 macOS 废纸篓；绿色照片留在原位。GUI 这项操作不重命名、不写 Finder 标签。
+- **CLI/TUI 整理**：使用 `--apply` 或 TUI 确认执行时，会按组号重命名、写入 Finder 标签并移动虚焦照片；执行前可用 `--dry-run` 或 `d` 预览，CLI/TUI 的撤销清单仍可用 `--undo` / `u` 恢复。
+- CLI/TUI 默认先展示分组结果，确认后才修改文件；TUI 的 `d` 或 CLI 的 `--dry-run` 完全不改动文件。
 - 审阅阶段的手动改选（`[` `]`）和排除（`x` `s`）只影响本次运行的计划，不会提前改动磁盘；被排除的照片不参与重命名，也不会被写入红/黄/绿标签，包括本来会被预处理红标的照片。想要恢复自动结果按 `R`。
 - 重命名采用“先改临时名、再改目标名”的两段式，失败会尝试回滚。
 - 执行后会在所选根文件夹写入隐藏文件 `.picpicker-undo.json`，按相对目录记录原名、新名、原始标签和移动记录；`u` 或 `--undo` 可完整还原（含红标/黄标/绿标、虚焦移动，空 `虚焦/` 目录会被清理）。
@@ -376,6 +412,7 @@ picpicker --undo --folder ~/Pictures/2026-11-11
 
 ```text
 Sources/PicPicker/
+  GUI/              SwiftUI App、审阅网格、EXIF 检视器、进度卡片
   main.swift        入口与命令行解析
   Models.swift      数据模型、预处理阈值、选项解析
   Scanner.swift     递归扫描 + 相对路径计算
@@ -391,8 +428,11 @@ Sources/PicPicker/
   AppModel.swift    异步分析状态机
   TUI.swift         审阅界面与结果渲染
   Terminal.swift    ANSI/终端尺寸/按键处理
+Sources/PicPickerFinderSync/
+  FinderSyncExt.swift Finder 文件夹右键「在 PicPicker 中打开」扩展
 Tests/PicPickerTests/  单元测试
 build.sh             编译并安装到 PATH
+build_app.sh          构建并安装 macOS App 与 Finder Sync 扩展
 ```
 
 测试放在 iCloud 目录里时 `swift test` 会因为资源分叉导致 codesign 失败，把构建产物放到别处即可：

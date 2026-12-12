@@ -153,7 +153,7 @@ struct ReviewTile: View {
     private var status: TileStatus { TileStatus(record: record, isWinner: isWinner, isExcluded: isExcluded) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .center, spacing: 0) {
             ZStack {
                 Rectangle().fill(Color(nsColor: .quaternaryLabelColor).opacity(0.22))
                 ThumbnailView(record: record, side: nil, aspectRatio: nil, fitWithinFrame: true) { ratio in
@@ -204,12 +204,14 @@ struct ReviewTile: View {
             }
             .frame(maxWidth: .infinity)
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .center, spacing: 3) {
                 Text(record.originalName)
                     .font(.system(size: min(15, max(9, 15 * tileScale)), weight: isWinner || record.isUserKept ? .semibold : .regular))
                     .lineLimit(1)
                     .minimumScaleFactor(0.12)
                     .allowsTightening(true)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity, alignment: .center)
 
                 Text(status.caption)
                     .font(.system(size: min(12, max(8, 12 * tileScale))))
@@ -217,6 +219,8 @@ struct ReviewTile: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.12)
                     .allowsTightening(true)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity, alignment: .center)
             }
             .padding(.top, 8)
             .padding(.horizontal, 2)
@@ -232,7 +236,6 @@ struct ReviewTile: View {
                 model.setExcluded(record, excluded: !isExcluded)
             }
             Divider()
-            Button("在 Finder 中显示") { model.revealInFinder(record) }
             Button("用默认程序打开") { model.open(record) }
         }
     }

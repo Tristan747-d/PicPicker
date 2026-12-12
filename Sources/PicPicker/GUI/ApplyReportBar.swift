@@ -1,7 +1,6 @@
 import SwiftUI
 
 struct ApplyReportBar: View {
-    @EnvironmentObject private var model: AppViewModel
     let report: ApplyReport
 
     @State private var showFailures = false
@@ -25,13 +24,6 @@ struct ApplyReportBar: View {
                     }
                 }
 
-                if let undoURL = report.undoURL {
-                    Button("显示撤销记录") {
-                        NSWorkspace.shared.activateFileViewerSelecting([undoURL])
-                    }
-                }
-
-                Button("在 Finder 中显示") { model.revealFolder() }
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 10)
