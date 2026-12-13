@@ -17,7 +17,13 @@ struct GroupingProfile: Codable, Sendable {
         /// 彩色相关允许比亮度要求低多少。
         var colorAllowance = 0.12
         /// 3×3 局部块相关允许比全局亮度要求低多少。
-        var localAllowance = 0.18
+        /// 3×3 局部块允许低于亮度门槛的幅度。舞台连拍里主体轻微移动，
+        /// 局部块会比整图亮度掉得更快；0.22 在实测数据上仍能把换姿势的帧挡住。
+        var localAllowance = 0.22
+        /// 同一瞬间连拍（拍摄时间相差不足 1 秒）的局部块绝对下限。
+        /// 这类帧的底部观众/手臂常有移动，允许局部块低于此值时不再一票否决；
+        /// 全局亮度、梯度、颜色证据仍必须通过。
+        var localFloor = 0.50
         /// 两项都超过这里视为“同一张图的副本”，直接成组。
         var identicalLuma = 0.985
         var identicalEdge = 0.95
@@ -47,6 +53,8 @@ struct GroupingProfile: Codable, Sendable {
                 ?? fallback.colorAllowance
             localAllowance = try container.decodeIfPresent(Double.self, forKey: .localAllowance)
                 ?? fallback.localAllowance
+            localFloor = try container.decodeIfPresent(Double.self, forKey: .localFloor)
+                ?? fallback.localFloor
             identicalLuma = try container.decodeIfPresent(Double.self, forKey: .identicalLuma)
                 ?? fallback.identicalLuma
             identicalEdge = try container.decodeIfPresent(Double.self, forKey: .identicalEdge)
@@ -111,6 +119,8 @@ struct GroupingProfile: Codable, Sendable {
     var pair = Pair()
     var burst = Burst()
     var thresholdMap = ThresholdMap()
+    /// 场景自适应像素门槛。默认模式完全沿用原标定值。
+    var sceneAdaptation = true
 
     init() {}
 
@@ -123,6 +133,7 @@ struct GroupingProfile: Codable, Sendable {
         burst = try container.decodeIfPresent(Burst.self, forKey: .burst) ?? Burst()
         thresholdMap = try container.decodeIfPresent(ThresholdMap.self, forKey: .thresholdMap)
             ?? ThresholdMap()
+        sceneAdaptation = try container.decodeIfPresent(Bool.self, forKey: .sceneAdaptation) ?? true
     }
 
     static let `default` = GroupingProfile()
@@ -135,6 +146,34 @@ struct GroupingProfile: Codable, Sendable {
 
     func requirement(threshold: Double, burstRelaxation: Double) -> Double {
         requirement(threshold: threshold) - burstRelaxation
+    }
+
+    /// 只根据当前照片对本身的已测特征调整门槛，不读取文件夹名或 EXIF。
+    /// 高反差舞台/夜景要压住曝光瞬时变化；低细节远景色适当保留颜色和局部证据。
+    func adjustedRequirement(
+        threshold: Double,
+        burstRelaxation: Double,
+        lhs: ImageRecord,
+        rhs: ImageRecord
+    ) -> Double {
+        let base = requirement(threshold: threshold, burstRelaxation: burstRelaxation)
+        guard sceneAdaptation else { return base }
+        let meanLuma = (lhs.meanLuma + rhs.meanLuma) / 2
+        let contrast = (lhs.luminanceStd + rhs.luminanceStd) / 2
+        let clipped = (lhs.clippedFraction + rhs.clippedFraction) / 2
+
+        // 暗场景（舞台、夜景）的自动增益会让同一次快门的相邻帧亮度轻微漂移，
+        // 这里只允许小幅放宽；绝不收紧，否则连拍相邻帧会被拆散。
+        if meanLuma < 0.38, clipped > 0.02 {
+            return max(thresholdMap.lowerBound, base - 0.006)
+        }
+        if meanLuma < 0.26, contrast > 0.22 {
+            return max(thresholdMap.lowerBound, base - 0.004)
+        }
+        if contrast < 0.10, meanLuma >= 0.38, meanLuma <= 0.82 {
+            return max(thresholdMap.lowerBound, base - 0.003)
+        }
+        return base
     }
 
     /// 像素分数是否落在需要模型/人工复核的灰区。
@@ -153,11 +192,22 @@ struct GroupingProfile: Codable, Sendable {
             && score.color >= pair.identicalColor
     }
 
-    func passesPixelGate(_ score: StructuralScore, requirement: Double) -> Bool {
-        score.luma >= requirement
+    func passesPixelGate(
+        _ score: StructuralScore,
+        requirement: Double,
+        localFloor: Double? = nil
+    ) -> Bool {
+        let localPass: Bool
+        if let localFloor {
+            // 同一瞬间连拍：局部块允许降到绝对下限，不再一票否决。
+            localPass = score.local >= min(requirement - pair.localAllowance, localFloor)
+        } else {
+            localPass = score.local >= requirement - pair.localAllowance
+        }
+        return score.luma >= requirement
             && score.edge >= requirement - pair.edgeAllowance
             && score.color >= requirement - pair.colorAllowance
-            && score.local >= requirement - pair.localAllowance
+            && localPass
     }
 
     static func load(path: String?) -> GroupingProfile {

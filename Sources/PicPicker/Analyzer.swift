@@ -56,7 +56,7 @@ private struct DecodedImage {
 
 enum ImageAnalyzer {
     static var defaultConcurrency: Int {
-        max(2, min(10, ProcessInfo.processInfo.activeProcessorCount))
+        max(2, min(6, ProcessInfo.processInfo.activeProcessorCount))
     }
 
     static func analyzeAll(
@@ -96,6 +96,94 @@ enum ImageAnalyzer {
             }
         }
 
+        return results.compactMap { $0 }
+    }
+
+    /// 重扫时只对新增或改动过的照片做视觉分析；未改动照片沿用上次记录。
+    /// 进度中的 completed 包含缓存命中，用户看到的是“整批完成情况”。
+    static func analyzeAll(
+        urls: [URL],
+        cached: [ImageRecord],
+        concurrency: Int = defaultConcurrency,
+        onProgress: @escaping @Sendable (_ completed: Int, _ name: String) -> Void
+    ) async -> [ImageRecord] {
+        guard !urls.isEmpty else { return [] }
+        let cachedByPath = Dictionary(uniqueKeysWithValues: cached.map {
+            ($0.url.standardizedFileURL.path, $0)
+        })
+        let reusedCount = urls.reduce(0) { partial, url in
+            partial + (AnalysisCache.reusableRecord(cachedByPath[url.standardizedFileURL.path], for: url) ? 1 : 0)
+        }
+        if reusedCount == urls.count {
+            onProgress(urls.count, urls.last?.lastPathComponent ?? "")
+            return urls.compactMap { url in
+                AnalysisCache.reusableRecord(cachedByPath[url.standardizedFileURL.path], for: url)
+                    ? cachedByPath[url.standardizedFileURL.path]
+                    : nil
+            }
+        }
+
+        var results = [ImageRecord?](repeating: nil, count: urls.count)
+        var pending: [(index: Int, url: URL)] = []
+        var reused = 0
+        for (index, url) in urls.enumerated() {
+            if let record = AnalysisCache.reusable(cachedByPath[url.standardizedFileURL.path], for: url) {
+                results[index] = record
+                reused += 1
+            } else {
+                pending.append((index, url))
+            }
+        }
+        if reused > 0 {
+            onProgress(reused, "复用上次分析结果")
+        }
+
+        // RAW 的 RAW 解码是 CoreImage 的串行重任务，多个高像素文件并行会把
+        // 内存推到数百 MB 并在 RawCamera 内部等待。普通 JPG 仍保持原并发。
+        let jpegLimit = max(1, min(concurrency, pending.count))
+        let rawLimit = 1
+        var runningRaw = 0
+        var rawQueue = pending.filter { ImageRecord.rawExtensions.contains($0.url.pathExtension.lowercased()) }
+        var jpegQueue = pending.filter { !ImageRecord.rawExtensions.contains($0.url.pathExtension.lowercased()) }
+        if !pending.isEmpty {
+            await withTaskGroup(of: (Int, ImageRecord).self) { group in
+                var running = 0
+                func enqueueGroup() {
+                    while running < jpegLimit {
+                        if runningRaw < rawLimit, !rawQueue.isEmpty,
+                           (jpegQueue.isEmpty || runningRaw == 0) {
+                            let item = rawQueue.removeFirst()
+                            running += 1
+                            runningRaw += 1
+                            group.addTask { (item.index, await analyze(url: item.url)) }
+                        } else if !jpegQueue.isEmpty {
+                            let item = jpegQueue.removeFirst()
+                            running += 1
+                            group.addTask { (item.index, await analyze(url: item.url)) }
+                        } else if !rawQueue.isEmpty, runningRaw < rawLimit {
+                            let item = rawQueue.removeFirst()
+                            running += 1
+                            runningRaw += 1
+                            group.addTask { (item.index, await analyze(url: item.url)) }
+                        } else {
+                            break
+                        }
+                    }
+                }
+                enqueueGroup()
+                var completed = reused
+                while let (index, record) = await group.next() {
+                    results[index] = record
+                    completed += 1
+                    onProgress(completed, record.originalName)
+                    running -= 1
+                    if ImageRecord.rawExtensions.contains(record.url.pathExtension.lowercased()) {
+                        runningRaw -= 1
+                    }
+                    enqueueGroup()
+                }
+            }
+        }
         return results.compactMap { $0 }
     }
 
@@ -626,6 +714,20 @@ enum ImageAnalyzer {
             score -= 0.15
         }
         return clamp(score)
+    }
+}
+
+/// 照片文件大小与修改时间都没变，就认为上次分析结果仍有效。
+/// 不做哈希，代价是极端情况下可能错过不改变 mtime 的回滚；收益是重扫接近零成本。
+enum AnalysisCache {
+    static func reusableRecord(_ record: ImageRecord?, for url: URL) -> Bool {
+        guard let record, record.isAnalyzed else { return false }
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        return values?.fileSize != nil && values?.contentModificationDate != nil
+    }
+
+    static func reusable(_ record: ImageRecord?, for url: URL) -> ImageRecord? {
+        reusableRecord(record, for: url) ? record : nil
     }
 }
 

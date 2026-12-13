@@ -22,6 +22,8 @@ struct PhotoEXIF: Sendable {
     var colorSpace: String?
     var lightSource: String?
     var fileFormat: String?
+    /// 由本机可选设备名单提供；默认不存在，也不在公开仓库里内置个人数据。
+    var photographer: String?
 
     var isEmpty: Bool {
         camera == nil && lens == nil && aperture == nil && shutter == nil && iso == nil
@@ -48,6 +50,7 @@ enum EXIFReader {
         let make = (tiff?[kCGImagePropertyTIFFMake] as? String)?.trimmingCharacters(in: .whitespaces)
         let model = (tiff?[kCGImagePropertyTIFFModel] as? String)?.trimmingCharacters(in: .whitespaces)
         info.camera = cameraModelName(model: model, make: make)
+        info.photographer = PhotographerDirectory.shared.photographer(forCamera: info.camera)
 
         if let lens = (exif?[kCGImagePropertyExifLensModel] as? String)?.trimmingCharacters(in: .whitespaces),
            !lens.isEmpty {
@@ -255,5 +258,52 @@ enum EXIFReader {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
         return formatter.string(fromByteCount: Int64(size))
+    }
+}
+
+/// 读取用户自己的设备名单。名单只保存在本机配置目录，不是公开仓库的一部分。
+/// JSON 结构：{ "Nikon Z7_2": "姓名", "Canon EOS 6D Mark II": "姓名" }。
+final class PhotographerDirectory {
+    static let shared = PhotographerDirectory()
+
+    private let queue = DispatchQueue(label: "picpicker.photographerdirectory", qos: .utility)
+    private var cache: [String: String]?
+
+    private init() {}
+
+    func photographer(forCamera camera: String?) -> String? {
+        guard let camera else { return nil }
+        return queue.sync {
+            if cache == nil {
+                let url = FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent("Library/Application Support/PicPicker/device-roster.json")
+                cache = (try? JSONDecoder().decode([String: String].self, from: Data(contentsOf: url))) ?? [:]
+            }
+            let key = Self.normalize(camera)
+            if let exact = cache?[key] { return exact }
+            let values = cache ?? [:]
+            // 允许配置文件多写一个品牌或空格；长度相同才算精确型号匹配。
+            return values.first { Self.normalize($0.key) == key }?.value
+        }
+    }
+
+    private static func normalize(_ value: String) -> String {
+        var result = value.uppercased()
+        let prefixes = ["NIKON CORPORATION", "NIKON", "CANON INC.", "CANON", "SONY", "FUJIFILM"]
+        var stripped = true
+        while stripped {
+            stripped = false
+            for prefix in prefixes where result.hasPrefix(prefix) {
+                result = String(result.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                stripped = true
+                break
+            }
+        }
+        return result
+            .replacingOccurrences(of: "MARK", with: "")
+            .replacingOccurrences(of: "EOS", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: "-", with: "")
+            .filter { $0.isLetter || $0.isNumber }
     }
 }

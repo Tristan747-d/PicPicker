@@ -6,6 +6,10 @@ struct ThresholdControl: View {
 
     var body: some View {
         HStack(spacing: 8) {
+            Toggle("场景阈值", isOn: $model.useSceneAdaptation)
+                .toggleStyle(.checkbox)
+                .font(.caption)
+                .help("按照片亮度/反差微调门槛；默认开启，可随时回退")
             Text("严格度")
                 .font(.caption)
                 .foregroundStyle(.secondary)

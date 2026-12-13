@@ -35,6 +35,7 @@ final class AppModel: @unchecked Sendable {
     private var startedAt: Date?
     private var endedAt: Date?
     private var records: [ImageRecord] = []
+    private var lastRecords: [ImageRecord] = []
     private var groups: [PhotoGroup] = []
     private var summary = AnalysisSummary()
     private var applyReport: ApplyReport?
@@ -120,6 +121,10 @@ final class AppModel: @unchecked Sendable {
     func setFolder(_ url: URL) {
         lock.lock()
         folder = url
+        lastRecords = records
+        persistedSessions = (try? reviewStateURLFor(url)
+            .flatMap { try Data(contentsOf: $0) }
+            .flatMap { try JSONDecoder().decode(PersistedSession.self, from: $0) }) ?? PersistedSession()
         stage = .scanning
         total = 0
         completed = 0
@@ -138,6 +143,15 @@ final class AppModel: @unchecked Sendable {
         lock.unlock()
     }
 
+    private func reviewStateURLFor(_ folder: URL) -> URL? {
+        let support = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/PicPicker/sessions", isDirectory: true)
+        let key = folder.standardizedFileURL.path
+            .replacingOccurrences(of: "/", with: "_")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        return support.appendingPathComponent("\(key).json")
+    }
+
     func start(folder: URL) {
         setFolder(folder)
         let generation: Int = mutateReturning {
@@ -150,9 +164,13 @@ final class AppModel: @unchecked Sendable {
             do {
                 let scanned = try ImageScanner.scan(folder: folder)
                 guard self.isCurrent(generation) else { return }
-                let pairing = self.preferRaw
-                    ? RawPairing.split(scanned)
-                    : RawPairing.Split(urls: scanned, companions: [:])
+                var pairing: RawPairing.Split
+                if self.preferRaw {
+                    pairing = RawPairing.split(scanned)
+                    pairing = Self.directoryIndependentPairing(scanned, pairing)
+                } else {
+                    pairing = RawPairing.Split(urls: scanned, companions: [:])
+                }
                 let urls = pairing.urls
                 self.mutate {
                     self.total = scanned.count
@@ -164,7 +182,8 @@ final class AppModel: @unchecked Sendable {
                 }
                 guard !urls.isEmpty else { return }
 
-                let analyzed = await ImageAnalyzer.analyzeAll(urls: urls) { completed, name in
+                let previous = self.mutateReturning { self.lastRecords }
+                let analyzed = await ImageAnalyzer.analyzeAll(urls: urls, cached: previous) { completed, name in
                     self.mutate {
                         guard self.runGeneration == generation else { return }
                         self.completed = completed
@@ -191,6 +210,21 @@ final class AppModel: @unchecked Sendable {
                     }
                 }
                 let ordered = analyzed.sorted { naturalCompare($0.sortKey, $1.sortKey) }
+
+                let byStem = Dictionary(grouping: ordered) {
+                    $0.url.deletingPathExtension().lastPathComponent.lowercased()
+                }
+                for members in byStem.values where members.count > 1 {
+                    for record in members {
+                        let others = members.filter { $0 !== record }
+                        let sameBase = others.first {
+                            $0.url.deletingLastPathComponent().standardizedFileURL
+                                == record.url.deletingLastPathComponent().standardizedFileURL
+                        }
+                        let candidate = sameBase ?? others.first
+                        record.relatedFileName = candidate.map { relativePath(of: $0.url, in: folder) }
+                    }
+                }
 
                 let candidates = ordered.filter { $0.isAnalyzed && !$0.isExcludedFromPicking }
                 let judgeable = candidates.filter { record in
@@ -318,6 +352,7 @@ final class AppModel: @unchecked Sendable {
 
                 guard self.isCurrent(generation) else { return }
                 self.mutate {
+                    self.lastRecords = self.records
                     guard self.runGeneration == generation else { return }
                     self.records = ordered + companions
                     self.similarityIndex = index
@@ -333,11 +368,40 @@ final class AppModel: @unchecked Sendable {
                 if self.autoApply {
                     self.beginApply(preview: false)
                 }
+                if let remote = self.visionAssist, remote.configuration.reviewsAtReview {
+                    let base = self.mutateReturning { (self.records, self.refine(groups: self.baseGroups)) }
+                    _ = await remote.suggest(in: base.0, groups: base.1) { completed, total in
+                        self.mutate {
+                            self.visionNote = "本地视觉建议 \(completed)/\(total)…"
+                        }
+                    }
+                }
             } catch {
                 guard self.isCurrent(generation) else { return }
                 self.fail(error.localizedDescription)
             }
         }
+    }
+
+    /// 跨目录的 RAW+JPG：一张照片不能同时作为两张照片的伴随文件。
+    /// 只有同名组合唯一时配对，照片本身仍全部参与分析，避免丢片或漏组。
+    private static func directoryIndependentPairing(_ urls: [URL], _ existing: RawPairing.Split) -> RawPairing.Split {
+        var companions = existing.companions
+        let existingPairs = Set(existing.companions.values.flatMap { $0 })
+        let byDirectoryBase = Dictionary(grouping: urls) { url in
+            url.deletingPathExtension().lastPathComponent.lowercased()
+        }
+        for members in byDirectoryBase.values {
+            guard !members.contains(where: { existingPairs.contains($0) }) else { continue }
+            let raws = members.filter { ImageRecord.rawExtensions.contains($0.pathExtension.lowercased()) }
+            let jpegs = members.filter { ImageRecord.jpegExtensions.contains($0.pathExtension.lowercased()) }
+            guard raws.count == 1, jpegs.count == 1,
+                  let raw = raws.first, let jpeg = jpegs.first,
+                  raw.deletingLastPathComponent().standardizedFileURL
+                    != jpeg.deletingLastPathComponent().standardizedFileURL else { continue }
+            companions[raw.standardizedFileURL.path] = [jpeg]
+        }
+        return RawPairing.Split(urls: urls, companions: companions)
     }
 
     func cancel() {
@@ -415,6 +479,27 @@ final class AppModel: @unchecked Sendable {
         }
     }
 
+    func recomputeWithCurrentThreshold() {
+        lock.lock()
+        recomputeGeneration += 1
+        let generation = recomputeGeneration
+        let index = similarityIndex
+        let value = threshold
+        lock.unlock()
+        guard let index else { return }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let grouped = index.groups(threshold: value)
+            guard let self else { return }
+            self.mutate {
+                guard self.recomputeGeneration == generation else { return }
+                self.baseGroups = grouped
+                self.groups = self.refine(groups: grouped)
+                self.summary.groups = self.groups.count
+                self.summary.groupedPhotos = self.groups.reduce(0) { $0 + $1.records.count }
+            }
+        }
+    }
+
     /// 只保留仍是选定最佳的成员标记，避免排除后最佳被钉在已隐藏的照片上。
     private func refine(groups: [PhotoGroup]) -> [PhotoGroup] {
         let index = similarityIndex
@@ -462,8 +547,10 @@ final class AppModel: @unchecked Sendable {
                 record.isUserWinner = false
                 record.isUserKept = false
             }
+            recordPersisted([record])
             regenerateGroups()
         }
+        savePersistedSessions()
     }
 
     func keep(_ record: ImageRecord, additive: Bool = false) {
@@ -473,8 +560,10 @@ final class AppModel: @unchecked Sendable {
             if !additive, let group = groups.first(where: { $0.records.contains { $0 === record } }) {
                 for member in group.records { member.isUserWinner = member === record }
             }
+            recordPersisted([record])
             regenerateGroups()
         }
+        savePersistedSessions()
     }
 
     func setWinner(_ record: ImageRecord, additive: Bool = false) {
@@ -492,8 +581,10 @@ final class AppModel: @unchecked Sendable {
                 }
             }
             record.isUserExcluded = false
+            recordPersisted([record])
             regenerateGroups()
         }
+        savePersistedSessions()
     }
 
     func rotateWinner(of group: PhotoGroup, forward: Bool) {
@@ -517,8 +608,10 @@ final class AppModel: @unchecked Sendable {
                 member.isUserExcluded = true
                 member.isUserWinner = false
             }
+            recordPersisted(group.records)
             regenerateGroups()
         }
+        savePersistedSessions()
     }
 
     func resetManualSelections() {
@@ -528,8 +621,137 @@ final class AppModel: @unchecked Sendable {
                 record.isUserWinner = false
                 record.isUserKept = false
             }
+            recordPersisted(records)
             regenerateGroups()
         }
+        savePersistedSessions()
+    }
+
+    func setRating(_ record: ImageRecord, to rating: Int) {
+        mutate {
+            record.rating = min(5, max(0, rating))
+            recordPersisted([record])
+        }
+        savePersistedSessions()
+    }
+
+    func setRating(_ records: [ImageRecord], to rating: Int) {
+        mutate {
+            for record in records {
+                record.rating = min(5, max(0, rating))
+            }
+            recordPersisted(records)
+        }
+        savePersistedSessions()
+    }
+
+    func batchExclude(_ records: [ImageRecord]) {
+        mutate {
+            for record in records {
+                record.isUserExcluded = true
+                record.isUserWinner = false
+                record.isUserKept = false
+            }
+            recordPersisted(records)
+            regenerateGroups()
+        }
+        savePersistedSessions()
+    }
+
+    func batchKeep(_ records: [ImageRecord]) {
+        mutate {
+            for record in records {
+                record.isUserExcluded = false
+                record.isUserKept = true
+            }
+            recordPersisted(records)
+            regenerateGroups()
+        }
+        savePersistedSessions()
+    }
+
+    func clearGroupManualSelection(_ records: [ImageRecord]) {
+        mutate {
+            for record in records {
+                record.isUserExcluded = false
+                record.isUserWinner = false
+                record.isUserKept = false
+            }
+            recordPersisted(records)
+            regenerateGroups()
+        }
+        savePersistedSessions()
+    }
+
+    private struct PersistedEntry: Codable {
+        var excluded = false
+        var kept = false
+        var winner = false
+        var rating = 0
+        var sourcePath = ""
+        var size: Int64 = 0
+        var modified: Double = 0
+    }
+
+    private struct PersistedSession: Codable {
+        var entries: [String: PersistedEntry] = [:]
+    }
+
+    private var persistedSessions = PersistedSession()
+
+    private var reviewStateURL: URL? {
+        guard let folder else { return nil }
+        let support = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/PicPicker/sessions", isDirectory: true)
+        let key = folder.standardizedFileURL.path
+            .replacingOccurrences(of: "/", with: "_")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        return support.appendingPathComponent("\(key).json")
+    }
+
+    /// 图片大小或修改时间变了才恢复人工状态；只按文件名匹配会把同名新照片误当成旧照片。
+    private func restoredEntry(for record: ImageRecord) -> PersistedEntry? {
+        let path = record.relativeDirectory.isEmpty
+            ? record.originalName
+            : "\(record.relativeDirectory)/\(record.originalName)"
+        let values = try? record.url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let size = Int64(values?.fileSize ?? 0)
+        let modified = values?.contentModificationDate?.timeIntervalSince1970 ?? 0
+        guard let entry = persistedSessions.entries[path],
+              entry.size == size,
+              abs(entry.modified - modified) < 0.001 else { return nil }
+        return entry
+    }
+
+    private func savePersistedSessions() {
+        guard let url = reviewStateURL else { return }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(persistedSessions).write(to: url, options: .atomic)
+        } catch {
+            visionNote = "人工审阅状态保存失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func recordPersisted(_ records: [ImageRecord]) {
+        for record in records where !record.isCompanion {
+            persistedSessions.entries[record.sortKey] = persistedEntry(record)
+        }
+    }
+
+    private func persistedEntry(_ record: ImageRecord) -> PersistedEntry {
+        let values = try? record.url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        return PersistedEntry(
+            excluded: record.isUserExcluded,
+            kept: record.isUserKept,
+            winner: record.isUserWinner,
+            rating: record.rating,
+            sourcePath: record.relativeDirectory.isEmpty
+                ? record.originalName
+                : "\(record.relativeDirectory)/\(record.originalName)",
+            size: Int64(values?.fileSize ?? 0),
+            modified: values?.contentModificationDate?.timeIntervalSince1970 ?? 0
+        )
     }
 
     func beginApply(preview: Bool) {

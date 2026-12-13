@@ -112,7 +112,8 @@ let model = AppModel(
         VisionConfiguration(
             endpoint: $0,
             model: options.vlmModel,
-            verifiesPairs: options.vlmPairs
+            verifiesPairs: options.vlmPairs,
+            reviewsAtReview: options.vlmReview
         )
     },
     dumpPairsPath: options.dumpPairsPath,

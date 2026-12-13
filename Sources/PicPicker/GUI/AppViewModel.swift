@@ -4,6 +4,23 @@ import Foundation
 import QuickLookUI
 import SwiftUI
 
+struct ReviewFilter: Equatable {
+    enum Mode: String, CaseIterable, Identifiable {
+        case all = "全部"
+        case duplicate = "重复组"
+        case batch = "无重复"
+        case unprocessed = "待审"
+        case flagged = "红黄标"
+        case excluded = "已排除"
+        case rated = "已评星"
+        var id: String { rawValue }
+    }
+
+    var mode: Mode = .all
+    var minRating = 0
+    var onlyUnrated = false
+}
+
 /// SwiftUI 层对 `AppModel` 的观察适配。
 ///
 /// 后端仍然只有 `AppModel` 一个状态源；这里按 100 ms 轮询快照，
@@ -37,12 +54,41 @@ final class AppViewModel: ObservableObject {
     @Published var autoAdvanceEnabled: Bool = UserDefaults.standard.object(forKey: "PicPicker.autoAdvanceAfterGroup") as? Bool ?? true {
         didSet { UserDefaults.standard.set(autoAdvanceEnabled, forKey: "PicPicker.autoAdvanceAfterGroup") }
     }
+    @Published var useSceneAdaptation: Bool = UserDefaults.standard.object(forKey: "PicPicker.useSceneAdaptation") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(useSceneAdaptation, forKey: "PicPicker.useSceneAdaptation")
+            model.groupingProfile.sceneAdaptation = useSceneAdaptation
+            model.recomputeWithCurrentThreshold()
+            refresh()
+        }
+    }
+    @Published var vlmReviewEnabled: Bool = UserDefaults.standard.bool(forKey: "PicPicker.vlmReview") {
+        didSet {
+            UserDefaults.standard.set(vlmReviewEnabled, forKey: "PicPicker.vlmReview")
+        }
+    }
+    @Published var vlmEndpoint: String = UserDefaults.standard.string(forKey: "PicPicker.vlmEndpoint") ?? "" {
+        didSet {
+            UserDefaults.standard.set(vlmEndpoint, forKey: "PicPicker.vlmEndpoint")
+            model.visionAssist = VisionConfiguration.fromDefaults().map(VisionAssist.init(configuration:))
+        }
+    }
+    @Published var vlmModel: String = UserDefaults.standard.string(forKey: "PicPicker.vlmModel") ?? "default" {
+        didSet {
+            UserDefaults.standard.set(vlmModel, forKey: "PicPicker.vlmModel")
+            model.visionAssist = VisionConfiguration.fromDefaults().map(VisionAssist.init(configuration:))
+        }
+    }
     @Published var configuration: Configuration
     @Published var showInspector = true
     @Published var showApplyConfirmation = false
     @Published var statusMessage: String?
     @Published var trashResultMessage: String?
     @Published private(set) var isTrashing = false
+    @Published var selectedRecordIDs: Set<ObjectIdentifier> = []
+    @Published var showOverview = false
+    @Published var filter = ReviewFilter()
+    @Published var lastSelectedRecordID: ObjectIdentifier?
 
     private let model: AppModel
     private var ticker: AnyCancellable?
@@ -56,11 +102,14 @@ final class AppViewModel: ObservableObject {
             threshold: Configuration().threshold,
             autoApply: false,
             jsonOutput: false,
-            dryRun: false
+            dryRun: false,
+            visionConfiguration: VisionConfiguration.fromDefaults()
         )
         self.model = model
         self.configuration = Configuration()
         self.snapshot = model.snapshot()
+        let stored = UserDefaults.standard.object(forKey: "PicPicker.useSceneAdaptation") as? Bool ?? true
+        model.groupingProfile.sceneAdaptation = stored
         startTicking()
     }
 
@@ -78,12 +127,60 @@ final class AppViewModel: ObservableObject {
         let next = model.snapshot()
         guard signature(of: next) != lastSignature else { return }
         lastSignature = signature(of: next)
+        persistReviewPreferences()
         snapshot = next
+        restoreReviewPreferences()
         if selectedGroupID == nil, let first = displayGroups(for: next).first?.id {
             selectedGroupID = first
         }
         if displayGroups(for: next).allSatisfy({ $0.id != selectedGroupID }) {
             selectedGroupID = displayGroups(for: next).first?.id
+        }
+        if next.stage == .reviewing || next.stage == .finished {
+            scheduleThumbnailPreload()
+        }
+    }
+
+    private var preloadTask: Task<Void, Never>?
+    private var upgradeTask: Task<Void, Never>?
+
+    /// 进入审阅后，在后台按顺序把整批缩略图填进缓存。
+    /// 当前组先升级到高分辨率，其余照片再按顺序补 640 px 缩略图。
+    private func scheduleThumbnailPreload() {
+        guard preloadTask == nil else { return }
+        let visibleIDs = Set((selectedGroup?.records ?? []).map(ObjectIdentifier.init))
+        let urls = snapshot.records
+            .filter {
+                !$0.isCompanion && $0.isAnalyzed
+                    && !visibleIDs.contains(ObjectIdentifier($0))
+            }
+            .map(\.url)
+        // 高分辨率升级不再等整批 640 px 铺完：157 张会排到几十秒之后，
+        // 看起来像“永远不换高清”。当前组始终排在最前。
+        scheduleThumbnailUpgrade()
+        guard !urls.isEmpty else { return }
+        preloadTask = Task(priority: .utility) {
+            await ThumbnailStore.shared.preload(urls)
+            await MainActor.run { self.preloadTask = nil }
+        }
+    }
+
+    /// 缩略图先快速铺满，再按顺序把每张替换成更高分辨率预览。
+    private func scheduleThumbnailUpgrade() {
+        guard upgradeTask == nil else { return }
+        let visibleURLs = (selectedGroup?.sortedRecords ?? [])
+            .filter { !$0.isCompanion && $0.isAnalyzed }
+            .map(\.url)
+        let visiblePaths = Set(visibleURLs.map(\.path))
+        let remainingURLs = snapshot.records
+            .filter { !$0.isCompanion && $0.isAnalyzed }
+            .filter { !visiblePaths.contains($0.url.path) }
+            .map(\.url)
+        let urls = visibleURLs + remainingURLs
+        guard !urls.isEmpty else { return }
+        upgradeTask = Task(priority: .utility) {
+            await ThumbnailStore.shared.upgrade(urls)
+            await MainActor.run { self.upgradeTask = nil }
         }
     }
 
@@ -92,8 +189,8 @@ final class AppViewModel: ObservableObject {
             .map { "\($0.id):\($0.records.count):\($0.winner.originalName)" }
             .joined(separator: ",")
         let manualKey = snapshot.records
-            .filter { $0.isUserExcluded || $0.isUserKept || $0.isUserWinner }
-            .map { "\($0.originalName):\($0.isUserExcluded):\($0.isUserKept):\($0.isUserWinner)" }
+            .filter { $0.isUserExcluded || $0.isUserKept || $0.isUserWinner || $0.rating != 0 }
+            .map { "\($0.originalName):\($0.isUserExcluded):\($0.isUserKept):\($0.isUserWinner):\($0.rating)" }
             .joined(separator: ",")
         return [
             String(describing: snapshot.stage),
@@ -121,10 +218,26 @@ final class AppViewModel: ObservableObject {
         open(folder: url)
     }
 
+    func restart() {
+        guard let folder else { return }
+        open(folder: folder)
+    }
+
+    func cancel() {
+        model.cancel()
+    }
+
     func open(folder url: URL) {
+        preloadTask?.cancel()
+        preloadTask = nil
+        upgradeTask?.cancel()
+        upgradeTask = nil
         exclusionDissolveTasks.values.forEach { $0.cancel() }
         exclusionDissolveTasks.removeAll()
         dissolvedRecordIDs.removeAll()
+        selectedRecordIDs.removeAll()
+        showOverview = false
+        filter = ReviewFilter()
         folder = url
         selectedGroupID = nil
         exclusionUndoStack.removeAll()
@@ -141,13 +254,56 @@ final class AppViewModel: ObservableObject {
         model.start(folder: url)
     }
 
-    func restart() {
-        guard let folder else { return }
-        open(folder: folder)
+    // MARK: - 可恢复的审阅状态
+
+    private struct StoredPreferences: Codable {
+        var selectedGroupID: Int?
+        var autoAdvanceEnabled: Bool?
     }
 
-    func cancel() {
-        model.cancel()
+    private var lastReviewStateKey: String?
+    private var appliedSessionKey: String?
+
+    private var reviewStateURL: URL? {
+        guard let folder = snapshot.folder ?? folder else { return nil }
+        let support = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/PicPicker", isDirectory: true)
+        let key = folder.standardizedFileURL.path
+            .replacingOccurrences(of: "/", with: "_")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        return support.appendingPathComponent("ui-\(key).json")
+    }
+
+    private func persistReviewPreferences() {
+        guard snapshot.stage == .reviewing || snapshot.stage == .finished,
+              let url = reviewStateURL else { return }
+        guard url.path != lastReviewStateKey || lastSignature.isEmpty else { return }
+        let preferences = StoredPreferences(
+            selectedGroupID: selectedGroupID,
+            autoAdvanceEnabled: autoAdvanceEnabled
+        )
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(preferences).write(to: url, options: .atomic)
+            lastReviewStateKey = url.path
+        } catch {
+            statusMessage = "审阅界面状态保存失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func restoreReviewPreferences() {
+        guard appliedSessionKey == nil,
+              let url = reviewStateURL,
+              let data = try? Data(contentsOf: url),
+              let preferences = try? JSONDecoder().decode(StoredPreferences.self, from: data) else { return }
+        appliedSessionKey = url.path
+        if let saved = preferences.selectedGroupID,
+           groups.contains(where: { $0.id == saved }) {
+            selectedGroupID = saved
+        }
+        if let auto = preferences.autoAdvanceEnabled {
+            autoAdvanceEnabled = auto
+        }
     }
 
     // MARK: - 审阅操作
@@ -173,6 +329,7 @@ final class AppViewModel: ObservableObject {
                 return nil
             }
             var display = PhotoGroup(id: group.id, records: members, winner: winner)
+            display.originalRecords = group.records
             display.layoutOrder = group.layoutOrder
             return display
         }
@@ -209,6 +366,7 @@ final class AppViewModel: ObservableObject {
             hoveredRecord = nil
             focusedRecord = nil
         }
+        prioritizeVisibleThumbnails()
     }
 
     func selectAdjacentGroup(_ offset: Int) {
@@ -220,6 +378,14 @@ final class AppViewModel: ObservableObject {
             hoveredRecord = nil
             focusedRecord = nil
         }
+        prioritizeVisibleThumbnails()
+    }
+
+    /// 切组后立刻把新组的照片插到高分辨率升级队列最前。
+    private func prioritizeVisibleThumbnails() {
+        upgradeTask?.cancel()
+        upgradeTask = nil
+        scheduleThumbnailUpgrade()
     }
 
     func focus(_ record: ImageRecord) {
@@ -227,6 +393,13 @@ final class AppViewModel: ObservableObject {
     }
 
     var keyboardTargetRecord: ImageRecord? {
+        if showOverview {
+            if let hoveredRecord, overviewRecords.contains(where: { $0 === hoveredRecord }) {
+                return hoveredRecord
+            }
+            guard let focusedRecord, overviewRecords.contains(where: { $0 === focusedRecord }) else { return nil }
+            return focusedRecord
+        }
         guard let group = selectedGroup else { return nil }
         if let hoveredRecord, group.records.contains(where: { $0 === hoveredRecord }) {
             return hoveredRecord
@@ -236,6 +409,11 @@ final class AppViewModel: ObservableObject {
     }
 
     func keep(_ record: ImageRecord, additive: Bool = false) {
+        if !selectedRecordIDs.isEmpty, selectedRecordIDs.contains(ObjectIdentifier(record)),
+           selectedRecordIDs.count > 1 {
+            batchKeepSelected()
+            return
+        }
         clearDissolveState(for: record)
         withAnimation(.easeInOut(duration: 0.52)) {
             model.keep(record, additive: additive)
@@ -263,7 +441,205 @@ final class AppViewModel: ObservableObject {
     }
 
     func setExcluded(_ record: ImageRecord, excluded: Bool) {
+        if excluded, !selectedRecordIDs.isEmpty,
+           selectedRecordIDs.contains(ObjectIdentifier(record)),
+           selectedRecordIDs.count > 1 {
+            batchExcludeSelected()
+            return
+        }
         applyExclusion(record, excluded: excluded, autoAdvance: false)
+    }
+
+    // MARK: - 评星、总览与多选
+
+    func setRating(_ rating: Int, for records: [ImageRecord]) {
+        guard !records.isEmpty else { return }
+        model.setRating(records, to: rating)
+        refresh()
+    }
+
+    func rateKeyboardTarget(_ rating: Int) {
+        if let target = keyboardTargetRecord {
+            setRating(rating, for: [target])
+        } else if !selectedRecordIDs.isEmpty {
+            setRating(rating, for: recordsForSelectedIDs)
+        }
+    }
+
+    func rateSelectedPhotos(_ rating: Int) {
+        guard !selectedRecordIDs.isEmpty else { return }
+        setRating(rating, for: recordsForSelectedIDs)
+    }
+
+    var recordsForSelectedIDs: [ImageRecord] {
+        snapshot.records.filter { selectedRecordIDs.contains(ObjectIdentifier($0)) && !$0.isCompanion }
+    }
+
+    func selectRecord(_ record: ImageRecord, modifiers: NSEvent.ModifierFlags = []) {
+        let id = ObjectIdentifier(record)
+        if modifiers.contains(.shift), let lastID = lastSelectedRecordID,
+           let last = snapshot.records.first(where: { ObjectIdentifier($0) == lastID }),
+           let group = selectedGroup {
+            let ordered = group.sortedRecords
+            if let from = ordered.firstIndex(where: { $0 === last }),
+               let to = ordered.firstIndex(where: { $0 === record }) {
+                let range = min(from, to)...max(from, to)
+                selectedRecordIDs.formUnion(ordered[range].map(ObjectIdentifier.init))
+                return
+            }
+        }
+        if modifiers.contains(.command) {
+            if selectedRecordIDs.contains(id) {
+                selectedRecordIDs.remove(id)
+            } else {
+                selectedRecordIDs.insert(id)
+            }
+            lastSelectedRecordID = id
+            return
+        }
+        selectedRecordIDs = [id]
+        lastSelectedRecordID = id
+    }
+
+    func selectAllInGroup() {
+        guard let group = selectedGroup else { return }
+        selectedRecordIDs = Set(group.sortedRecords.filter { !$0.isCompanion }.map(ObjectIdentifier.init))
+        lastSelectedRecordID = group.sortedRecords.first.map(ObjectIdentifier.init)
+    }
+
+    func clearSelection() {
+        selectedRecordIDs.removeAll()
+        lastSelectedRecordID = nil
+    }
+
+    func batchExcludeSelected() {
+        let selected = recordsForSelectedIDs
+        guard !selected.isEmpty else { return }
+        exclusionUndoStack.append(contentsOf: selected.map {
+            ExclusionUndoEntry(record: $0, wasExcluded: $0.isUserExcluded, previousGroupID: selectedGroupID)
+        })
+        withAnimation(.easeInOut(duration: 0.28)) {
+            model.batchExclude(selected)
+            refresh()
+        }
+        clearSelection()
+    }
+
+    func batchKeepSelected() {
+        let selected = recordsForSelectedIDs
+        guard !selected.isEmpty else { return }
+        withAnimation(.easeInOut(duration: 0.32)) {
+            model.batchKeep(selected)
+            refresh()
+        }
+        clearSelection()
+    }
+
+    func clearGroupManualSelection() {
+        guard let group = selectedGroup else { return }
+        model.clearGroupManualSelection(group.originalRecords)
+        refresh()
+    }
+
+    func focusNextUnprocessed() {
+        guard let group = selectedGroup else { return }
+        let ordered = group.sortedRecords.filter {
+            !$0.isCompanion && !$0.isUserExcluded && !$0.isUserKept && !$0.isUserWinner
+        }
+        guard let current = keyboardTargetRecord else {
+            hoveredRecord = nil
+            focusedRecord = ordered.first
+            return
+        }
+        let index = ordered.firstIndex(where: { $0 === current })
+        let next = index.flatMap { ordered.indices.contains($0 + 1) ? ordered[$0 + 1] : nil }
+            ?? ordered.first(where: { $0 !== current })
+        if let next {
+            hoveredRecord = nil
+            focusedRecord = next
+        }
+    }
+
+    var overviewRecords: [ImageRecord] {
+        snapshot.records.filter { record in
+            guard !record.isCompanion && record.isAnalyzed else { return false }
+            let group = groups.first { group in
+                group.records.contains { $0 === record }
+            }
+            switch filter.mode {
+            case .all:
+                break
+            case .duplicate:
+                guard let group, !group.isReviewBatch, group.id != 0 else { return false }
+            case .batch:
+                guard group?.isReviewBatch == true else { return false }
+            case .unprocessed:
+                if record.isUserExcluded || record.isUserKept || record.isUserWinner { return false }
+                if let group, !group.isReviewBatch, group.id != 0, record === group.winner { return false }
+                if record.rating > 0 { return false }
+            case .flagged:
+                guard record.isExcludedFromPicking || record.hasYellowFlag else { return false }
+            case .excluded:
+                guard record.isUserExcluded else { return false }
+            case .rated:
+                guard record.rating > 0 else { return false }
+            }
+            if filter.minRating > 0, record.rating < filter.minRating { return false }
+            if filter.onlyUnrated, record.rating != 0 { return false }
+            return true
+        }
+    }
+
+    func selectOverviewRecord(_ record: ImageRecord, modifiers: NSEvent.ModifierFlags = []) {
+        let id = ObjectIdentifier(record)
+        if modifiers.contains(.shift), let lastID = lastSelectedRecordID,
+           let last = overviewRecords.first(where: { ObjectIdentifier($0) == lastID }),
+           let from = overviewRecords.firstIndex(where: { $0 === last }),
+           let to = overviewRecords.firstIndex(where: { $0 === record }) {
+            let range = min(from, to)...max(from, to)
+            selectedRecordIDs.formUnion(overviewRecords[range].map(ObjectIdentifier.init))
+            return
+        }
+        if modifiers.contains(.command) {
+            if selectedRecordIDs.contains(id) {
+                selectedRecordIDs.remove(id)
+            } else {
+                selectedRecordIDs.insert(id)
+            }
+            lastSelectedRecordID = id
+        } else {
+            selectedRecordIDs = [id]
+            lastSelectedRecordID = id
+        }
+    }
+
+    func toggleOverview() {
+        showOverview.toggle()
+        clearSelection()
+    }
+
+    func exitOverview() {
+        guard showOverview else { return }
+        showOverview = false
+        clearSelection()
+    }
+
+    func selectAllOverview() {
+        selectedRecordIDs = Set(overviewRecords.map(ObjectIdentifier.init))
+        lastSelectedRecordID = overviewRecords.first.map(ObjectIdentifier.init)
+    }
+
+    func jumpToSelected() {
+        guard let id = selectedRecordIDs.first ?? lastSelectedRecordID,
+              let record = snapshot.records.first(where: { ObjectIdentifier($0) == id }),
+              let group = groups.first(where: { group in
+                  group.records.contains { $0 === record }
+              }) else { return }
+        showOverview = false
+        clearSelection()
+        selectedGroupID = group.id
+        hoveredRecord = nil
+        focusedRecord = record
     }
 
     private func applyExclusion(_ record: ImageRecord, excluded: Bool, autoAdvance: Bool) {
@@ -308,7 +684,7 @@ final class AppViewModel: ObservableObject {
             guard autoAdvance, self.autoAdvanceEnabled,
                   self.selectedGroupID == previousGroupID,
                   let group else { return }
-            let groupIsComplete = group.records.allSatisfy { item in
+            let groupIsComplete = group.originalRecords.allSatisfy { item in
                 item.isCompanion || item.isUserExcluded || item.isUserKept || item.isUserWinner
                     || (group.id != 0 && item === group.winner)
             }
@@ -368,8 +744,29 @@ final class AppViewModel: ObservableObject {
 
     func adjustThreshold(by delta: Double) {
         configuration.threshold = min(0.60, max(0.10, configuration.threshold + delta))
+        model.groupingProfile.sceneAdaptation = useSceneAdaptation
         model.adjustThreshold(by: delta)
         refresh()
+    }
+
+    func triggerVLMReview() {
+        guard let assist = model.visionAssist else {
+            statusMessage = "请先填写本机 VLM 服务地址"
+            return
+        }
+        let records = snapshot.records
+        let baseGroups = snapshot.baseGroups
+        Task {
+            await assist.suggest(in: records, groups: baseGroups) { completed, total in
+                Task { @MainActor in
+                    self.statusMessage = "本地视觉建议 \(completed)/\(total)"
+                }
+            }
+            await MainActor.run {
+                self.refresh()
+                self.statusMessage = "本地视觉建议已生成；自动分组与自动最佳未被修改"
+            }
+        }
     }
 
     // MARK: - 执行
@@ -392,6 +789,7 @@ final class AppViewModel: ObservableObject {
         var passed = Set(groups
             .filter { $0.id != 0 }
             .reduce(into: Set<ObjectIdentifier>()) { result, group in
+                guard !group.isReviewBatch else { return }
                 guard !group.winner.isUserExcluded else { return }
                 result.insert(ObjectIdentifier(group.winner))
             })
@@ -407,7 +805,7 @@ final class AppViewModel: ObservableObject {
         let duplicateBestByID = Dictionary(
             uniqueKeysWithValues: groups
                 .filter { $0.id != 0 && !$0.isReviewBatch }
-                .flatMap { group in group.records.map { (ObjectIdentifier($0), ObjectIdentifier($0) == ObjectIdentifier(group.winner)) } }
+                .flatMap { group in group.originalRecords.map { (ObjectIdentifier($0), ObjectIdentifier($0) == ObjectIdentifier(group.winner)) } }
         )
         return snapshot.records.filter { record in
             guard !record.isCompanion else { return false }

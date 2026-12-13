@@ -11,8 +11,24 @@ struct VisionConfiguration: Sendable {
     var concurrency: Int = 4
     /// 是否用模型复核灰区照片对（慢，默认关闭；文档判定始终启用）。
     var verifiesPairs = false
+    /// 初筛完成后，逐组给审阅建议；不改变自动分组结果。
+    var reviewsAtReview = false
     /// 发给模型的图片最长边。太小会看不清人物姿势，太大又拖慢请求。
     var imageMaxPixel: Int = 1024
+}
+
+extension VisionConfiguration {
+    /// GUI 没有命令行参数，使用一份显式保存在偏好里的本机服务配置。
+    static func fromDefaults() -> VisionConfiguration? {
+        let defaults = UserDefaults.standard
+        guard let endpoint = defaults.string(forKey: "PicPicker.vlmEndpoint"),
+              let url = VisionAssist.normalizeEndpoint(endpoint) else { return nil }
+        return VisionConfiguration(
+            endpoint: url,
+            model: defaults.string(forKey: "PicPicker.vlmModel") ?? "default",
+            reviewsAtReview: defaults.bool(forKey: "PicPicker.vlmReview")
+        )
+    }
 }
 
 /// 需要模型裁决的一对照片。
@@ -30,6 +46,13 @@ struct VisionOutcome: Sendable {
     var failed = 0
     /// 两次提问结论不一致、交回像素判定的对数。
     var uncertain = 0
+    var truncated = false
+}
+
+struct VisionReviewOutcome: Sendable {
+    var suggestions: [ObjectIdentifier: String] = [:]
+    var attempted = 0
+    var failed = 0
     var truncated = false
 }
 
@@ -175,6 +198,74 @@ final class VisionAssist: @unchecked Sendable {
             }
         }
         return review
+    }
+
+    /// 只在完整分组完成后，为照片量适中的组生成建议。
+    /// 返回给 AppModel 的结果只写 `visionSuggestion`，绝不修改照片的排除/最佳状态。
+    @discardableResult
+    func suggest(
+        in records: [ImageRecord],
+        groups: [PhotoGroup],
+        onProgress: (@Sendable (Int, Int) -> Void)? = nil
+    ) async -> VisionReviewOutcome {
+        let eligible = groups.filter { !$0.isReviewBatch && $0.records.count >= 2 && $0.records.count <= 8 }
+            .prefix(configuration.maxCalls)
+        guard !eligible.isEmpty else { return VisionReviewOutcome() }
+        let model = await resolveModel()
+        var outcome = VisionReviewOutcome(attempted: eligible.count)
+        var completed = 0
+
+        await withTaskGroup(of: (ObjectIdentifier, String?).self) { group in
+            var iterator = eligible.makeIterator()
+            func enqueue(_ pair: PhotoGroup) {
+                let winner = pair.winner
+                let members = pair.records
+                group.addTask { [self] in
+                    (ObjectIdentifier(winner), await recommend(members: members, winner: winner, model: model))
+                }
+            }
+            for _ in 0..<max(1, min(configuration.concurrency, eligible.count)) {
+                if let pair = iterator.next() { enqueue(pair) }
+            }
+            while let (id, suggestion) = await group.next() {
+                completed += 1
+                onProgress?(completed, eligible.count)
+                if let suggestion {
+                    outcome.suggestions[id] = suggestion
+                } else {
+                    outcome.failed += 1
+                }
+                if let next = iterator.next() { enqueue(next) }
+            }
+        }
+        for record in records {
+            record.visionSuggestion = outcome.suggestions[ObjectIdentifier(record)]
+        }
+        return outcome
+    }
+
+    private func recommend(members: [ImageRecord], winner: ImageRecord, model: String) async -> String? {
+        guard !members.isEmpty else { return nil }
+        var content: [[String: Any]] = []
+        for (index, record) in members.prefix(8).enumerated() {
+            guard let data = imageData(for: record, maxPixel: 512) else { continue }
+            content.append(["type": "text", "text": "\(index + 1)"])
+            content.append(imageContent(data))
+        }
+        guard !content.isEmpty else { return nil }
+        let existing = members.firstIndex(where: { $0 === winner }).map { $0 + 1 }
+        content.insert([
+            "type": "text",
+            "text": "这些是同一场景的候选照片。请结合构图、人物表情、清晰度和遮挡，选出最适合保留的一张。"
+                + "只输出最佳照片的编号（1 到 \(members.count)），不要输出任何其他文字。"
+        ], at: 0)
+        guard let answer = await chat(content: content, model: model, maxTokens: 8) else { return nil }
+        let digits = answer.compactMap { $0.wholeNumberValue }
+        guard let chosen = digits.first, members.indices.contains(chosen - 1) else { return nil }
+        if let existing, existing != chosen {
+            return "建议第 \(chosen) 张；原自动最佳第 \(existing) 张"
+        }
+        return "建议第 \(chosen) 张"
     }
 
     /// 返回 nil 表示没拿到答案。

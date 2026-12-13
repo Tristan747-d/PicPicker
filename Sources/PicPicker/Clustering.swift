@@ -257,9 +257,11 @@ struct SimilarityIndex {
                 guard isCoarseCandidate(lhs, rhs) else { continue }
                 guard let left = records[lhs].signature,
                       let right = records[rhs].signature else { continue }
-                let requirement = profile.requirement(
+                let requirement = profile.adjustedRequirement(
                     threshold: threshold,
-                    burstRelaxation: burstRelaxation(lhs, rhs)
+                    burstRelaxation: burstRelaxation(lhs, rhs),
+                    lhs: records[lhs],
+                    rhs: records[rhs]
                 )
                 let score = structuralScore(lhs, rhs, left: left, right: right)
                 guard needsModel(score, requirement: requirement) else { continue }
@@ -279,11 +281,18 @@ struct SimilarityIndex {
                 guard let left = records[lhs].signature,
                       let right = records[rhs].signature else { continue }
                 let score = structuralScore(lhs, rhs, left: left, right: right)
-                let requirement = profile.requirement(
+                let requirement = profile.adjustedRequirement(
                     threshold: threshold,
-                    burstRelaxation: burstRelaxation(lhs, rhs)
+                    burstRelaxation: burstRelaxation(lhs, rhs),
+                    lhs: records[lhs],
+                    rhs: records[rhs]
                 )
-                let grouped = profile.passesPixelGate(score, requirement: requirement)
+                let grouped = profile.passesPixelGate(
+                    score,
+                    requirement: requirement,
+                    localFloor: Self.isSameInstantBurst(records[lhs], records[rhs])
+                        ? profile.pair.localFloor : nil
+                )
                 let gap: Double
                 if let a = records[lhs].captureDate, let b = records[rhs].captureDate {
                     gap = abs(a.timeIntervalSince(b)).rounded()
@@ -320,6 +329,15 @@ struct SimilarityIndex {
             return false
         }
         return true
+    }
+
+    /// 同一瞬间的连拍帧：编号相邻且拍摄时间相差不超过 1 秒。
+    /// 这类帧允许在局部块上放宽，避免观众/手臂的小幅移动造成漏合并。
+    private static func isSameInstantBurst(_ left: ImageRecord, _ right: ImageRecord) -> Bool {
+        guard isBurstNeighbor(left, right),
+              let leftDate = left.captureDate,
+              let rightDate = right.captureDate else { return false }
+        return abs(leftDate.timeIntervalSince(rightDate)) <= 1.0
     }
 
     static func needsModel(_ score: StructuralScore, requirement: Double) -> Bool {
@@ -373,11 +391,17 @@ struct SimilarityIndex {
             left: leftSignature,
             right: rightSignature
         )
-        let requirement = profile.requirement(
+        let requirement = profile.adjustedRequirement(
             threshold: threshold,
-            burstRelaxation: burstRelaxation(lhs, rhs)
+            burstRelaxation: burstRelaxation(lhs, rhs),
+            lhs: left,
+            rhs: right
         )
-        let pixelVerdict = profile.passesPixelGate(score, requirement: requirement)
+        let pixelVerdict = profile.passesPixelGate(
+            score,
+            requirement: requirement,
+            localFloor: Self.isSameInstantBurst(left, right) ? profile.pair.localFloor : nil
+        )
         if isIdenticalCopy(score) {
             return pixelVerdict
         }
@@ -502,11 +526,6 @@ struct SimilarityIndex {
             dx: baseX,
             dy: baseY
         )
-        // 粗层位置上的相关性已经明显不及格，就没有必要细找。
-        if luma < Self.earlyExitFloor {
-            return StructuralScore(luma: luma, edge: 0, color: 0, local: 0)
-        }
-
         var bestX = baseX
         var bestY = baseY
         for dy in (baseY - 3)...(baseY + 3) {
@@ -524,6 +543,9 @@ struct SimilarityIndex {
                     bestY = dy
                 }
             }
+        }
+        if luma < Self.earlyExitFloor {
+            return StructuralScore(luma: luma, edge: 0, color: 0, local: 0)
         }
 
         let leftEdge = resample(lhs.edge, side: size, zoom: bestLHS)
@@ -586,6 +608,9 @@ struct SimilarityIndex {
     }
 
     /// 在同一次对齐结果上计算 3×3 局部块的最低相关性，避免小主体变化被全图均值稀释。
+    ///
+    /// 每块允许在全局对齐位置附近再微调 ±2 像素：舞台/球场里主体或前景观众
+    /// 小幅移动时，固定网格会把同一瞬间的相邻帧误判成不同画面。
     private static func localScore(
         _ a: [UInt8],
         _ b: [UInt8],
@@ -594,6 +619,7 @@ struct SimilarityIndex {
         dy: Int
     ) -> Double {
         let grid = 3
+        let searchRadius = 2
         var worst = 1.0
         for gy in 0..<grid {
             for gx in 0..<grid {
@@ -601,17 +627,22 @@ struct SimilarityIndex {
                 let x1 = (gx + 1) * side / grid
                 let y0 = gy * side / grid
                 let y1 = (gy + 1) * side / grid
-                let score = regionCorrelation(
-                    a,
-                    b,
-                    side: side,
-                    dx: dx,
-                    dy: dy,
-                    x0: x0,
-                    x1: x1,
-                    y0: y0,
-                    y1: y1
-                )
+                var score = -1.0
+                for sy in -searchRadius...searchRadius {
+                    for sx in -searchRadius...searchRadius {
+                        score = max(score, regionCorrelation(
+                            a,
+                            b,
+                            side: side,
+                            dx: dx + sx,
+                            dy: dy + sy,
+                            x0: x0,
+                            x1: x1,
+                            y0: y0,
+                            y1: y1
+                        ))
+                    }
+                }
                 worst = min(worst, score)
             }
         }
@@ -758,7 +789,9 @@ enum GroupEditor {
         var refined: [(members: [ImageRecord], winner: ImageRecord)] = []
 
         for group in groups {
-            let members = group.records.filter { !$0.isUserExcluded }
+            let members = group.isReviewBatch
+                ? group.records
+                : group.records.filter { !$0.isUserExcluded }
             guard members.count > 1 else { continue }
 
             let pinned = members.filter(\.isUserWinner)

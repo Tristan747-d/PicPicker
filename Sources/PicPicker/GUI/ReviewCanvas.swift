@@ -5,6 +5,21 @@ struct ReviewCanvas: View {
     @EnvironmentObject private var model: AppViewModel
 
     var body: some View {
+        ZStack {
+            if model.showOverview {
+                OverviewGrid()
+                    .transition(.asymmetric(
+                        insertion: .opacity.combined(with: .scale(scale: 0.97)),
+                        removal: .opacity.combined(with: .scale(scale: 1.02))
+                    ))
+            } else {
+                reviewCanvas
+            }
+        }
+        .animation(.snappy(duration: 0.26), value: model.showOverview)
+    }
+
+    private var reviewCanvas: some View {
         Group {
             if let group = model.selectedGroup {
                 GeometryReader { geometry in
@@ -26,6 +41,156 @@ struct ReviewCanvas: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onHover { inside in
             if !inside { model.hoveredRecord = nil }
+        }
+    }
+}
+
+struct OverviewGrid: View {
+    @EnvironmentObject private var model: AppViewModel
+
+    private let columns = [GridItem(.adaptive(minimum: 150, maximum: 240), spacing: 12)]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Picker("筛选", selection: $model.filter.mode) {
+                    ForEach(ReviewFilter.Mode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 116)
+
+                Picker("星级", selection: $model.filter.minRating) {
+                    Text("全部星级").tag(0)
+                    ForEach(1...5, id: \.self) { value in
+                        Text("≥ \(value) 星").tag(value)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 110)
+
+                Toggle("只看未评星", isOn: $model.filter.onlyUnrated)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+
+                Text("\(model.overviewRecords.count) 张")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Button("全选") { model.selectAllOverview() }
+                    .keyboardShortcut("a", modifiers: .command)
+                Button("定位") { model.jumpToSelected() }
+                    .disabled(model.selectedRecordIDs.isEmpty && model.lastSelectedRecordID == nil)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 9)
+            .background(.bar)
+            Divider()
+
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 14) {
+                    ForEach(model.overviewRecords, id: \.originalName) { record in
+                        OverviewTile(
+                            record: record,
+                            isSelected: model.selectedRecordIDs.contains(ObjectIdentifier(record))
+                        )
+                    }
+                }
+                .padding(20)
+            }
+
+            if !model.selectedRecordIDs.isEmpty {
+                HStack(spacing: 8) {
+                    Text("已选 \(model.selectedRecordIDs.count) 张")
+                        .font(.caption.weight(.medium))
+                    Button("保留") { model.batchKeepSelected() }
+                    Button("排除", role: .destructive) { model.batchExcludeSelected() }
+                    ForEach(1...5, id: \.self) { value in
+                        Button("\(value)★") { model.rateSelectedPhotos(value) }
+                    }
+                    Spacer()
+                    Button("清除选择") { model.clearSelection() }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+                .background(.bar)
+            }
+        }
+        .onExitCommand { model.clearSelection() }
+    }
+}
+
+private struct OverviewTile: View {
+    @EnvironmentObject private var model: AppViewModel
+    let record: ImageRecord
+    let isSelected: Bool
+
+    var body: some View {
+        VStack(spacing: 5) {
+            ZStack(alignment: .topLeading) {
+                ThumbnailTile(record: record)
+                    .frame(height: 126)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(isSelected ? Color.accentColor : Color.secondary.opacity(0.25), lineWidth: isSelected ? 3 : 1)
+                    }
+                if record.rating > 0 {
+                    Text(String(repeating: "★", count: record.rating))
+                        .font(.caption2)
+                        .foregroundStyle(.yellow)
+                        .padding(5)
+                }
+            }
+            Text(record.originalName)
+                .font(.caption2)
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+            if let related = record.relatedFileName {
+                Label("关联 \(related)", systemImage: "link")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            HStack(spacing: 2) {
+                ForEach(1...5, id: \.self) { value in
+                    Button {
+                        model.setRating(value, for: [record])
+                    } label: {
+                        Image(systemName: value <= record.rating ? "star.fill" : "star")
+                            .font(.system(size: 9))
+                            .foregroundStyle(value <= record.rating ? .yellow : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(6)
+        .background(isSelected ? Color.accentColor.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+        .onHover { inside in
+            model.hoveredRecord = inside ? record : nil
+            if inside { model.focus(record) }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            model.selectOverviewRecord(record)
+            model.jumpToSelected()
+        }
+        .onTapGesture {
+            model.selectOverviewRecord(record, modifiers: NSEvent.modifierFlags)
+        }
+        .contextMenu {
+            Button("在审阅页定位") {
+                model.selectOverviewRecord(record)
+                model.jumpToSelected()
+            }
+            Button("用默认程序打开") { model.open(record) }
+            Button("清除本组人工选择") { model.clearGroupManualSelection() }
         }
     }
 }
@@ -380,6 +545,16 @@ struct ReviewTile: View {
                         .animation(.easeInOut(duration: 0.52), value: isDissolved)
                 }
             }
+            .overlay(alignment: .topTrailing) {
+                if record.rating > 0 {
+                    Text(String(repeating: "★", count: record.rating))
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.yellow)
+                        .shadow(color: .black.opacity(0.8), radius: 2)
+                        .padding(6)
+                        .accessibilityLabel("\(record.rating) 星")
+                }
+            }
             .overlay(alignment: .bottom) {
                 if isHovering {
                     HoverActions(record: record, group: group)
@@ -422,7 +597,12 @@ struct ReviewTile: View {
         }
         .frame(height: maxImageHeight + captionHeight, alignment: .top)
         .contentShape(Rectangle())
-        .simultaneousGesture(TapGesture().onEnded { model.focus(record) })
+        .onTapGesture(count: 2) {
+            model.preview(record)
+        }
+        .onTapGesture {
+            model.focus(record)
+        }
         .contextMenu {
             Button(group.id == 0 || group.isReviewBatch ? "保留这张" : "设为最佳") {
                 if group.id == 0 || group.isReviewBatch || record.isExcludedFromPicking || record.hasYellowFlag { model.keep(record) }

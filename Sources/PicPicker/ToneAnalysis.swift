@@ -80,22 +80,32 @@ enum ToneAnalyzer {
             return result
         }
 
-        guard let whiteSigma = rawStructure(url: url, width: width, height: height, kind: .highlight),
-              let blackSigma = rawStructure(url: url, width: width, height: height, kind: .shadow) else {
+        let highlightNeeded = result.whiteFraction >= rawCandidateThreshold
+        let shadowNeeded = result.blackFraction >= rawCandidateThreshold
+        let whiteSigma = highlightNeeded
+            ? rawStructure(url: url, width: width, height: height, kind: .highlight)
+            : nil
+        let blackSigma = shadowNeeded
+            ? rawStructure(url: url, width: width, height: height, kind: .shadow)
+            : nil
+        guard (!highlightNeeded || whiteSigma != nil),
+              (!shadowNeeded || blackSigma != nil) else {
             // RAW 解码失败时退回保守判断：只按面积标记，不声称可恢复。
             result.isDeadWhite = isFlat && result.whiteFraction >= deadAreaThreshold
             result.isDeadBlack = isFlat && result.blackFraction >= deadAreaThreshold
             return result
         }
 
-        result.isDeadWhite = result.whiteFraction >= deadAreaThreshold && whiteSigma < flatSigma
-        result.isDeadBlack = result.blackFraction >= deadAreaThreshold && blackSigma < flatSigma
+        result.isDeadWhite = result.whiteFraction >= deadAreaThreshold
+            && (whiteSigma ?? flatSigma) < flatSigma
+        result.isDeadBlack = result.blackFraction >= deadAreaThreshold
+            && (blackSigma ?? flatSigma) < flatSigma
         result.highlightRecoverable = !result.isDeadWhite
             && result.whiteFraction >= rawCandidateThreshold
-            && whiteSigma >= flatSigma
+            && (whiteSigma ?? 0) >= flatSigma
         result.shadowRecoverable = !result.isDeadBlack
             && result.blackFraction >= rawCandidateThreshold
-            && blackSigma >= flatSigma
+            && (blackSigma ?? 0) >= flatSigma
         return result
     }
 
@@ -153,7 +163,20 @@ enum ToneAnalyzer {
     }
 
     private static func grayPixels(from image: CIImage, width: Int, height: Int) -> [UInt8]? {
-        guard let cgImage = context.createCGImage(image, from: image.extent) else { return nil }
+        // RAW 输出缓存整幅 45 MP 图会让 10 张照片的并发分析把内存推高到数百 MB。
+        // 只裁取用于 512 px 判定的中心区域，再按原比例缩放；换算方式与整图解码一致。
+        let extent = image.extent
+        let scaledWidth = Double(width) / Double(max(1, extent.width))
+        let scaledHeight = Double(height) / Double(max(1, extent.height))
+        let scale = max(CGFloat(scaledWidth), CGFloat(scaledHeight))
+        let workingScale = min(1, max(scale * 1.25, 1.0 / 128.0))
+        let workingExtent = CGRect(
+            x: extent.midX - extent.width * workingScale / 2,
+            y: extent.midY - extent.height * workingScale / 2,
+            width: extent.width * workingScale,
+            height: extent.height * workingScale
+        ).integral
+        guard let cgImage = context.createCGImage(image, from: workingExtent) else { return nil }
         return grayPixels(from: cgImage, width: width, height: height)
     }
 

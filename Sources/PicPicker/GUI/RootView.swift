@@ -30,9 +30,21 @@ struct RootView: View {
                 }
                 .help("重新分析当前文件夹")
                 .disabled(model.folder == nil || isBusy)
+
+                if model.snapshot.stage == .reviewing || model.snapshot.stage == .finished {
+                    ThresholdControl()
+                }
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    model.toggleOverview()
+                } label: {
+                    Label("总览", systemImage: "square.grid.3x3")
+                }
+                .disabled(model.snapshot.stage != .reviewing && model.snapshot.stage != .finished)
+                .help("所有照片与筛选")
+
                 if isBusy {
                     Button {
                         model.cancel()
@@ -117,7 +129,7 @@ struct WelcomeView: View {
                     .font(.system(size: 54, weight: .light))
                     .foregroundStyle(.tint)
 
-                Text("Picpicker选片 V6.5")
+                Text("Picpicker选片 V7.3")
                     .font(.system(size: 30, weight: .semibold, design: .rounded))
 
                 Text("本地识别重复与连拍，挑出每组最佳照片，按组重命名并打 Finder 标签")
@@ -176,6 +188,8 @@ struct WelcomeView: View {
 struct ReviewView: View {
     @EnvironmentObject private var model: AppViewModel
     @State private var keyboardMonitor: Any?
+    @State private var magnifyMonitor: Any?
+    @State private var magnifyAccumulator: CGFloat = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -207,7 +221,7 @@ struct ReviewView: View {
             }
         }
         .onAppear(perform: installKeyboardMonitor)
-        .onDisappear(perform: removeKeyboardMonitor)
+        .onDisappear(perform: removeEventMonitors)
     }
 
     private func installKeyboardMonitor() {
@@ -221,14 +235,24 @@ struct ReviewView: View {
                 model.undoLastPhotoExclusion()
                 return nil
             }
+            if event.modifierFlags.contains(.command),
+               event.charactersIgnoringModifiers?.lowercased() == "a",
+               !(event.window is QLPreviewPanel) {
+                if model.showOverview {
+                    model.selectAllOverview()
+                }
+                return nil
+            }
             guard event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
                   !(event.window is QLPreviewPanel) else { return event }
 
             switch event.keyCode {
             case 123:
+                guard !model.showOverview else { return event }
                 model.selectAdjacentGroup(-1)
                 return nil
             case 124:
+                guard !model.showOverview else { return event }
                 model.selectAdjacentGroup(1)
                 return nil
             case 49:
@@ -239,8 +263,12 @@ struct ReviewView: View {
                 break
             }
 
-            guard let key = event.charactersIgnoringModifiers?.lowercased(),
-                  let record = model.keyboardTargetRecord else { return event }
+            guard let key = event.charactersIgnoringModifiers?.lowercased() else { return event }
+            if key == "g" {
+                model.toggleOverview()
+                return nil
+            }
+            guard !model.showOverview, let record = model.keyboardTargetRecord else { return event }
             if key == "p" {
                 let additive = event.modifierFlags.contains(.shift)
                 if model.selectedGroup?.id == 0 || model.selectedGroup?.isReviewBatch == true
@@ -255,17 +283,56 @@ struct ReviewView: View {
                 if record.isUserExcluded {
                     model.setExcluded(record, excluded: false)
                 } else {
-                    model.excludeAndAdvance(record)
+                    if model.selectedRecordIDs.count > 1,
+                       model.selectedRecordIDs.contains(ObjectIdentifier(record)) {
+                        model.batchExcludeSelected()
+                    } else {
+                        model.excludeAndAdvance(record)
+                    }
                 }
                 return nil
+            }
+            if let rating = Int(key), (0...5).contains(rating) {
+                model.rateKeyboardTarget(rating)
+                return nil
+            }
+            if key == "n" {
+                model.focusNextUnprocessed()
+                return nil
+            }
+            return event
+        }
+
+        magnifyMonitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { [weak model] event in
+            guard let model,
+                  model.snapshot.stage == .reviewing || model.snapshot.stage == .finished,
+                  !(event.window is QLPreviewPanel) else { return event }
+            switch event.phase {
+            case .began:
+                magnifyAccumulator = 0
+            default:
+                break
+            }
+            magnifyAccumulator += event.magnification
+            if !model.showOverview, magnifyAccumulator < -0.12 {
+                model.toggleOverview()
+                magnifyAccumulator = 0
+            } else if model.showOverview, magnifyAccumulator > 0.12 {
+                model.exitOverview()
+                magnifyAccumulator = 0
+            }
+            if event.phase == .ended || event.phase == .cancelled {
+                magnifyAccumulator = 0
             }
             return event
         }
     }
 
-    private func removeKeyboardMonitor() {
+    private func removeEventMonitors() {
         if let keyboardMonitor { NSEvent.removeMonitor(keyboardMonitor) }
         keyboardMonitor = nil
+        if let magnifyMonitor { NSEvent.removeMonitor(magnifyMonitor) }
+        magnifyMonitor = nil
     }
 
     private var isFailed: Bool {
@@ -571,6 +638,7 @@ struct GroupStrip: View {
                 Image(systemName: "chevron.left")
             }
             .buttonStyle(.borderless)
+            .keyboardShortcut(.leftArrow, modifiers: .command)
             .disabled((index ?? 0) <= 0)
             .help("上一组")
 
@@ -605,6 +673,7 @@ struct GroupStrip: View {
                 Image(systemName: "chevron.right")
             }
             .buttonStyle(.borderless)
+            .keyboardShortcut(.rightArrow, modifiers: .command)
             .disabled((index ?? 0) >= model.groups.count - 1)
             .help("下一组")
 
@@ -614,13 +683,39 @@ struct GroupStrip: View {
                 .font(.caption)
                 .help("本组照片全部保留或排除后，自动进入下一组")
 
+            Toggle("场景阈值", isOn: $model.useSceneAdaptation)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.caption)
+                .help("只根据照片亮度与反差微调门槛，不改变分组算法")
+
             if group.id == 0 {
                 Label("红黄标优先", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.orange)
             }
 
+            if let suggestion = group.records.compactMap(\.visionSuggestion).first {
+                Label(suggestion, systemImage: "sparkles")
+                    .font(.caption)
+                    .foregroundStyle(.cyan)
+                    .help("本地视觉模型的审阅建议；未自动修改照片状态")
+            }
+
             Spacer(minLength: 8)
+
+            Menu {
+                Toggle("审阅阶段视觉建议", isOn: $model.vlmReviewEnabled)
+                TextField("本机 VLM 地址", text: $model.vlmEndpoint)
+                TextField("模型名", text: $model.vlmModel)
+                Divider()
+                Button("为当前结果生成建议") { model.triggerVLMReview() }
+                    .disabled(model.vlmEndpoint.isEmpty)
+            } label: {
+                Label("VLM", systemImage: "sparkles")
+            }
+            .menuStyle(.borderlessButton)
+            .help("初筛仍使用原像素算法；模型只提供审阅建议")
 
             Button {
                 withAnimation(.easeInOut(duration: 0.18)) {

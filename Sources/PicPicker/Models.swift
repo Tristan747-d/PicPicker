@@ -17,6 +17,7 @@ struct Options {
     var vlmEndpoint: URL?
     var vlmModel: String = "default"
     var vlmPairs: Bool = false
+    var vlmReview: Bool = false
     var dumpPairsPath: String?
     var profilePath: String?
     var videoPath: String?
@@ -46,6 +47,7 @@ struct Options {
       --vlm <地址>        用本机视觉模型复核拿不准的照片对，例如 http://127.0.0.1:8080/v1
       --vlm-model <名称>  视觉模型的模型名，默认 default
       --vlm-pairs         额外让视觉模型复核“拿不准的重复候选”（较慢）
+      --vlm-review        初筛后用本机视觉模型给组内审阅建议（不改变自动分组）
       --dump-pairs <文件> 导出候选照片对的像素特征（离线标定用，不改文件）
       --profile <文件>    使用指定的分组参数 JSON（默认 ~/.config/picpicker/grouping.json）
       --video <路径>      逐帧分析视频（Vision VideoProcessor），挑封面帧；只读，不动文件
@@ -120,6 +122,8 @@ struct Options {
                 }
             case "--vlm-pairs":
                 options.vlmPairs = true
+            case "--vlm-review":
+                options.vlmReview = true
             case "--dump-pairs":
                 if let value = nextValue(arg) {
                     options.dumpPairsPath = (value as NSString).expandingTildeInPath
@@ -226,6 +230,12 @@ final class ImageRecord: @unchecked Sendable {
     var isUserKept = false
     /// 审阅阶段手动指定为组内最佳。
     var isUserWinner = false
+    /// 人工星级 0…5；0 表示未评星。星级不参与自动分组和选优。
+    var rating = 0
+    /// 本地视觉模型在审阅阶段给出的组内建议；只供手动采纳，不参与初筛分组。
+    var visionSuggestion: String?
+    /// 同名的另一个文件（异目录或异格式），用于提示跨目录/RAW-JPG 关联。
+    var relatedFileName: String?
     var error: String?
     var relativeDirectory = ""
 
@@ -292,6 +302,8 @@ struct PhotoGroup: @unchecked Sendable {
     var id: Int
     var records: [ImageRecord]
     var winner: ImageRecord
+    /// 分组时冻结的所有成员，用于判断组是否已处理；与审阅中隐藏的成员无关。
+    var originalRecords: [ImageRecord] = []
     /// 无重复照片的审阅批次，不属于像素重复组。
     var isReviewBatch: Bool = false
     /// 分组完成时的成员顺序；审阅阶段的排除/恢复不改动版面。
@@ -301,6 +313,7 @@ struct PhotoGroup: @unchecked Sendable {
         self.id = id
         self.records = records
         self.winner = winner
+        self.originalRecords = records
         self.layoutOrder = records.map(ObjectIdentifier.init)
     }
 

@@ -96,4 +96,29 @@ enum RawPairing {
             companions: companions
         )
     }
+
+    /// 不丢文件：同一目录同名 RAW+JPG 仍保持配对，异目录同名也配对成一组。
+    static func pairingGroups(_ urls: [URL]) -> [PhotoPairing] {
+        var byKey: [String: (raw: [URL], jpeg: [URL])] = [:]
+        for url in urls {
+            let ext = url.pathExtension.lowercased()
+            let base = url.deletingPathExtension().lastPathComponent.lowercased()
+            let key = url.deletingLastPathComponent().standardizedFileURL.path + "|" + base
+            if ImageRecord.rawExtensions.contains(ext) {
+                byKey[key, default: ([], [])].raw.append(url)
+            } else if ImageRecord.jpegExtensions.contains(ext) {
+                byKey[key, default: ([], [])].jpeg.append(url)
+            }
+        }
+        return byKey.values.compactMap { pair in
+            guard pair.raw.count == 1, let raw = pair.raw.first,
+                  pair.jpeg.count == 1, let jpeg = pair.jpeg.first else { return nil }
+            return PhotoPairing(raw: raw, companion: jpeg)
+        }
+    }
+}
+
+struct PhotoPairing: Sendable {
+    let raw: URL
+    let companion: URL
 }

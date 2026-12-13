@@ -120,6 +120,26 @@ private struct ShoulderInfoCard: View {
         VStack(spacing: 0) {
             ShoulderRow(values: [exif.exposureMode, exif.shutter, exif.iso.map { "ISO \($0)" }, exif.aperture].compactMap { $0 }, size: 24)
             ShoulderRow(values: [exif.camera, exif.focalLength].compactMap { $0 }, size: 23)
+            if let photographer = exif.photographer {
+                HStack(spacing: 9) {
+                    if let avatar = PhotographerAvatars.shared.image(named: photographer) {
+                        Image(nsImage: avatar)
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFill()
+                            .frame(width: 30, height: 30)
+                            .clipShape(Circle())
+                            .overlay { Circle().strokeBorder(.white.opacity(0.65), lineWidth: 1) }
+                    }
+                    Text(photographer)
+                        .font(.system(size: 18, weight: .medium, design: .rounded))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.12)
+                    Spacer(minLength: 0)
+                }
+                .frame(minHeight: 48)
+            }
             ShoulderRow(values: [exif.megapixels, exif.bitDepth, exif.colorSpace].compactMap { $0 }, size: 21)
             ShoulderRow(values: [exif.pixelSize, whiteBalanceValue].compactMap { $0 }, size: 21)
             if exif.lens != nil || exif.aperture != nil {
@@ -161,6 +181,74 @@ private struct ShoulderRow: View {
         }
         .frame(minHeight: size > 22 ? 58 : 48)
         .textSelection(.enabled)
+    }
+}
+
+/// 头像目录由本机配置决定，按姓名精确匹配；文件不存在时不占位。
+final class PhotographerAvatars {
+    static let shared = PhotographerAvatars()
+
+    private let cache = NSCache<NSString, NSImage>()
+    private var filesByStem: [String: URL]?
+    private let directory: URL = {
+        if let configured = UserDefaults.standard.string(forKey: "PicPicker.avatarDirectory"),
+           !configured.isEmpty {
+            return URL(fileURLWithPath: (configured as NSString).expandingTildeInPath, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/PicPicker/avatars", isDirectory: true)
+    }()
+
+    private init() {
+        cache.countLimit = 80
+    }
+
+    func image(named name: String) -> NSImage? {
+        if let cached = cache.object(forKey: name as NSString) { return cached }
+        guard let url = avatarURL(named: name) else { return nil }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 120
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        cache.setObject(image, forKey: name as NSString)
+        return image
+    }
+
+    /// 头像文件名可能带设备后缀，例如「姓名 Z7_2.png」。
+    /// 先找完全同名文件，再找「姓名 + 空格」开头的文件。
+    private func avatarURL(named name: String) -> URL? {
+        let stem = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stem.isEmpty else { return nil }
+        if filesByStem == nil {
+            let keys: Set<URLResourceKey> = [.isRegularFileKey]
+            let urls = (try? FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: Array(keys),
+                options: [.skipsHiddenFiles]
+            )) ?? []
+            var map: [String: URL] = [:]
+            for url in urls {
+                let ext = url.pathExtension.lowercased()
+                guard ["png", "jpg", "jpeg", "heic", "webp"].contains(ext) else { continue }
+                let stem = url.deletingPathExtension().lastPathComponent
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                map[stem] = url
+            }
+            filesByStem = map
+        }
+        guard let files = filesByStem else { return nil }
+        if let exact = files[stem] { return exact }
+        let prefix = stem + " "
+        return files
+            .filter { $0.key.hasPrefix(prefix) }
+            .sorted { $0.key < $1.key }
+            .first?.value
     }
 }
 
