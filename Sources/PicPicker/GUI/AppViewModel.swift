@@ -142,7 +142,6 @@ final class AppViewModel: ObservableObject {
     }
 
     private var preloadTask: Task<Void, Never>?
-    private var upgradeTask: Task<Void, Never>?
 
     /// 进入审阅后，在后台按顺序把整批缩略图填进缓存。
     /// 当前组先升级到高分辨率，其余照片再按顺序补 640 px 缩略图。
@@ -155,32 +154,12 @@ final class AppViewModel: ObservableObject {
                     && !visibleIDs.contains(ObjectIdentifier($0))
             }
             .map(\.url)
-        // 高分辨率升级不再等整批 640 px 铺完：157 张会排到几十秒之后，
-        // 看起来像“永远不换高清”。当前组始终排在最前。
-        scheduleThumbnailUpgrade()
+        // 高清由可见图格按需解码；这里只负责把其余照片铺成 640 px 缩略图。
+        // 不再跑整批 1600 px 队列：它会用内嵌预览覆盖清晰图，还抢解码名额。
         guard !urls.isEmpty else { return }
         preloadTask = Task(priority: .utility) {
             await ThumbnailStore.shared.preload(urls)
             await MainActor.run { self.preloadTask = nil }
-        }
-    }
-
-    /// 缩略图先快速铺满，再按顺序把每张替换成更高分辨率预览。
-    private func scheduleThumbnailUpgrade() {
-        guard upgradeTask == nil else { return }
-        let visibleURLs = (selectedGroup?.sortedRecords ?? [])
-            .filter { !$0.isCompanion && $0.isAnalyzed }
-            .map(\.url)
-        let visiblePaths = Set(visibleURLs.map(\.path))
-        let remainingURLs = snapshot.records
-            .filter { !$0.isCompanion && $0.isAnalyzed }
-            .filter { !visiblePaths.contains($0.url.path) }
-            .map(\.url)
-        let urls = visibleURLs + remainingURLs
-        guard !urls.isEmpty else { return }
-        upgradeTask = Task(priority: .utility) {
-            await ThumbnailStore.shared.upgrade(urls)
-            await MainActor.run { self.upgradeTask = nil }
         }
     }
 
@@ -230,8 +209,6 @@ final class AppViewModel: ObservableObject {
     func open(folder url: URL) {
         preloadTask?.cancel()
         preloadTask = nil
-        upgradeTask?.cancel()
-        upgradeTask = nil
         exclusionDissolveTasks.values.forEach { $0.cancel() }
         exclusionDissolveTasks.removeAll()
         dissolvedRecordIDs.removeAll()
@@ -366,7 +343,6 @@ final class AppViewModel: ObservableObject {
             hoveredRecord = nil
             focusedRecord = nil
         }
-        prioritizeVisibleThumbnails()
     }
 
     func selectAdjacentGroup(_ offset: Int) {
@@ -378,14 +354,6 @@ final class AppViewModel: ObservableObject {
             hoveredRecord = nil
             focusedRecord = nil
         }
-        prioritizeVisibleThumbnails()
-    }
-
-    /// 切组后立刻把新组的照片插到高分辨率升级队列最前。
-    private func prioritizeVisibleThumbnails() {
-        upgradeTask?.cancel()
-        upgradeTask = nil
-        scheduleThumbnailUpgrade()
     }
 
     func focus(_ record: ImageRecord) {

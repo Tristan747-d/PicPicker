@@ -11,19 +11,18 @@ struct ThumbnailView: View {
     var side: CGFloat?
     var aspectRatio: CGFloat?
     var fitWithinFrame = false
-    /// 总览里的小格子只需要 640 px，避免把 1600 px 预览也塞进去。
-    var preferThumbnail = false
+    /// 审阅图格按实际显示尺寸请求的预览长边；总览忽略。
+    var targetPixel = 1600
     var onAspectRatioChange: ((CGFloat) -> Void)?
 
     @State private var image: NSImage?
-    @ObservedObject private var store = ThumbnailStore.shared
 
     var body: some View {
         Group {
             if let image {
                 Image(nsImage: image)
                     .resizable()
-                    .interpolation(.medium)
+                    .interpolation(.high)
                     .aspectRatio(contentMode: fitWithinFrame ? .fit : .fill)
             } else {
                 ZStack {
@@ -35,21 +34,21 @@ struct ThumbnailView: View {
             }
         }
         .modifier(ThumbnailShape(side: side, aspectRatio: aspectRatio, image: image, fitWithinFrame: fitWithinFrame))
-        .task(id: record.url) {
-            if let cached = ThumbnailStore.shared.image(for: record.url, preferThumbnail: preferThumbnail) {
+        .task(id: "\(record.url.path)|\(targetPixel)") {
+            if let cached = ThumbnailStore.shared.image(for: record.url) {
                 image = cached
                 reportAspectRatio(cached)
-                return
+            } else {
+                let loaded = await ThumbnailStore.shared.load(record.url)
+                image = loaded
+                if let loaded { reportAspectRatio(loaded) }
             }
-            let loaded = await ThumbnailStore.shared.load(record.url, preferThumbnail: preferThumbnail)
-            image = loaded
-            if let loaded { reportAspectRatio(loaded) }
-        }
-        .onChange(of: store.revision) { _, _ in
-            // 后台把某张图升级成高分辨率预览后，只替换对应视图。
-            guard !preferThumbnail,
-                  let upgraded = store.image(for: record.url), upgraded !== image else { return }
-            image = upgraded
+            // 每个可见图格自己按需升级到清晰预览，不依赖后台整批队列。
+            guard ThumbnailStore.shared.needsUpgrade(record.url, to: targetPixel) else { return }
+            guard let sharp = await ThumbnailStore.shared.preview(record.url, maxPixel: targetPixel) else { return }
+            guard !Task.isCancelled else { return }
+            image = sharp
+            reportAspectRatio(sharp)
         }
     }
 
@@ -59,7 +58,7 @@ struct ThumbnailView: View {
     }
 }
 
-/// 总览专用：不订阅高分辨率升级通知，避免上百个格子随后台刷新反复重建。
+/// 总览专用：固定用 640 px 缩略图，避免上百个格子同时解高清。
 struct ThumbnailTile: View {
     let record: ImageRecord
 
@@ -83,11 +82,11 @@ struct ThumbnailTile: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: record.url) {
-            if let cached = ThumbnailStore.shared.image(for: record.url, preferThumbnail: true) {
+            if let cached = ThumbnailStore.shared.thumbnail(for: record.url) {
                 image = cached
                 return
             }
-            image = await ThumbnailStore.shared.load(record.url, preferThumbnail: true)
+            image = await ThumbnailStore.shared.loadThumbnail(record.url)
         }
     }
 }
@@ -123,14 +122,8 @@ final class ThumbnailStore: ObservableObject {
     private let thumbCache = NSCache<NSURL, NSImage>()
     /// 审阅阶段从前往后逐张替换的 1600 px 预览。
     private let previewCache = NSCache<NSURL, NSImage>()
-    /// 每升级一张图递增，供可见视图刷新。
-    @Published private(set) var revision = 0
-    private let queue = DispatchQueue(
-        label: "picpicker.thumbnails",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
-
+    /// 记录每张预览的实际长边，避免用 NSImage.size 判断（RAW 的 size 可能是原图尺寸）。
+    private let pixelCache = NSCache<NSURL, NSNumber>()
     private init() {
         thumbCache.countLimit = 400
         thumbCache.totalCostLimit = 300 * 1024 * 1024
@@ -138,13 +131,37 @@ final class ThumbnailStore: ObservableObject {
         previewCache.totalCostLimit = 900 * 1024 * 1024
     }
 
-    func image(for url: URL, preferThumbnail: Bool = false) -> NSImage? {
-        if preferThumbnail {
-            return thumbCache.object(forKey: url as NSURL)
-                ?? previewCache.object(forKey: url as NSURL)
-        }
-        return previewCache.object(forKey: url as NSURL)
+    func image(for url: URL) -> NSImage? {
+        previewCache.object(forKey: url as NSURL)
             ?? thumbCache.object(forKey: url as NSURL)
+    }
+
+    func thumbnail(for url: URL) -> NSImage? {
+        thumbCache.object(forKey: url as NSURL)
+    }
+
+    /// 缓存里的图是否已经达到目标长边。
+    func needsUpgrade(_ url: URL, to maxPixel: Int) -> Bool {
+        guard previewCache.object(forKey: url as NSURL) != nil else { return true }
+        let actual = pixelCache.object(forKey: url as NSURL)?.doubleValue ?? 0
+        return actual < Double(maxPixel) * 0.95
+    }
+
+    /// 按需解码一张足够大的预览。不同目标尺寸会分别缓存，避免互相顶掉。
+    func preview(
+        _ url: URL,
+        maxPixel: Int,
+        priority: TaskPriority = .userInitiated
+    ) async -> NSImage? {
+        if !needsUpgrade(url, to: maxPixel),
+           let cached = previewCache.object(forKey: url as NSURL) {
+            return cached
+        }
+        // 请求足够大的长边，ImageIO 才会挑相机写入的大尺寸内嵌预览；
+        // 只要 1200 px 时它会退回小预览，放大后发虚。
+        guard let decoded = await decode(url, maxPixel: maxPixel, priority: priority) else { return nil }
+        store(decoded, for: url, preview: true)
+        return decoded
     }
 
     /// 审阅阶段后台预加载：按顺序低优先级解码，先填缓存，翻组时直接命中。
@@ -154,61 +171,56 @@ final class ThumbnailStore: ObservableObject {
         for url in urls {
             guard !Task.isCancelled else { return }
             if thumbCache.object(forKey: url as NSURL) != nil { continue }
-            if let decoded = await decode(url, maxPixel: 640) {
+            if let decoded = await decode(url, maxPixel: 640, priority: .utility) {
                 store(decoded, for: url, preview: false)
             }
             try? await Task.sleep(nanoseconds: 40_000_000)
         }
     }
 
-    /// 缩略图铺满后，从前往后逐张替换成更高分辨率的预览。
-    /// 每张之间留一点间隔，避免和用户的翻组操作抢资源。
-    func upgrade(_ urls: [URL]) async {
-        for url in urls {
-            guard !Task.isCancelled else { return }
-            if previewCache.object(forKey: url as NSURL) != nil {
-                // 已经升级过的图也要触发一次刷新，切组时才能立即显示高清。
-                await MainActor.run { self.revision &+= 1 }
-                continue
-            }
-            if let decoded = await decode(url, maxPixel: 1600) {
-                store(decoded, for: url, preview: true)
-                // 每张解码完立即刷新；可见组通常只有几张，不会造成总览抖动。
-                await MainActor.run { self.revision &+= 1 }
-            }
-            try? await Task.sleep(nanoseconds: 30_000_000)
-        }
-        await MainActor.run { self.revision &+= 1 }
+    func load(_ url: URL) async -> NSImage? {
+        if let cached = image(for: url) { return cached }
+        guard let decoded = await decode(url, maxPixel: 640, priority: .userInitiated) else { return nil }
+        store(decoded, for: url, preview: false)
+        return decoded
     }
 
-    func load(_ url: URL, preferThumbnail: Bool = false) async -> NSImage? {
-        if preferThumbnail {
-            if let cached = thumbCache.object(forKey: url as NSURL) { return cached }
-            guard let decoded = await decode(url, maxPixel: 640) else { return nil }
-            store(decoded, for: url, preview: false)
-            return decoded
-        }
-        if let cached = image(for: url) { return cached }
-        guard let decoded = await decode(url, maxPixel: 640) else { return nil }
+    /// 总览只读 640 px 缓存，绝不触发高清解码。
+    func loadThumbnail(_ url: URL) async -> NSImage? {
+        if let cached = thumbCache.object(forKey: url as NSURL) { return cached }
+        guard let decoded = await decode(url, maxPixel: 640, priority: .utility) else { return nil }
         store(decoded, for: url, preview: false)
         return decoded
     }
 
     private func store(_ image: NSImage, for url: URL, preview: Bool) {
+        let actualPixel = max(image.size.width, image.size.height)
         let cost = Int(image.size.width * image.size.height * 4)
         if preview {
+            // 后台队列可能晚于可见图格完成；不要让 1600 px 顶掉已经解出的 2400 px。
+            let existing = pixelCache.object(forKey: url as NSURL)?.doubleValue ?? 0
+            guard actualPixel >= existing else { return }
             // 高分辨率预览就位后，640 px 缩略图不再需要，省下内存。
             thumbCache.removeObject(forKey: url as NSURL)
             previewCache.setObject(image, forKey: url as NSURL, cost: cost)
+            pixelCache.setObject(NSNumber(value: Double(actualPixel)), forKey: url as NSURL)
         } else {
             thumbCache.setObject(image, forKey: url as NSURL, cost: cost)
         }
     }
 
-    private func decode(_ url: URL, maxPixel: Int) async -> NSImage? {
+    private func decode(
+        _ url: URL,
+        maxPixel: Int,
+        priority: TaskPriority
+    ) async -> NSImage? {
         // 高像素 RAW 的缩略图解码同样走 CoreImage，与分析任务争抢资源时
         // 会长时间不返回；限制同时解码数量，失败后再给一次机会。
-        await Self.rawGate.run {
+        // 关键：并发名额按优先级排队，可见图格不会被后台队列饿死。
+        // 清晰预览和 640 px 预加载使用两条独立通道：后台整批预加载
+        // 不会占住可见图格的解码名额，否则首张高清要等十几秒。
+        let gate = maxPixel >= 1200 ? Self.previewGate : Self.thumbGate
+        return await gate.run(priority: priority) {
             var decoded: NSImage?
             for attempt in 0..<2 {
                 decoded = await Self.decodeOffQueue(url, maxPixel: maxPixel)
@@ -223,35 +235,50 @@ final class ThumbnailStore: ObservableObject {
     private actor ConcurrencyGate {
         private let limit: Int
         private var running = 0
-        private var waiting: [CheckedContinuation<Void, Never>] = []
+        private var waiting: [(priority: TaskPriority, id: UInt64, continuation: CheckedContinuation<Void, Never>)] = []
+        private var nextID: UInt64 = 0
 
         init(limit: Int) { self.limit = limit }
 
-        func acquire() async {
+        func acquire(priority: TaskPriority) async {
             if running < limit {
                 running += 1
                 return
             }
-            await withCheckedContinuation { waiting.append($0) }
+            let id = nextID
+            nextID &+= 1
+            await withCheckedContinuation { continuation in
+                waiting.append((priority, id, continuation))
+                // 高优先级插到队首，同优先级保持先进先出。
+                waiting.sort {
+                    if $0.priority.rawValue != $1.priority.rawValue {
+                        return $0.priority.rawValue > $1.priority.rawValue
+                    }
+                    return $0.id < $1.id
+                }
+            }
         }
 
         func release() {
             if waiting.isEmpty {
                 running -= 1
             } else {
-                waiting.removeFirst().resume()
+                waiting.removeFirst().continuation.resume()
             }
         }
 
-        func run<T>(_ body: @Sendable () async -> T) async -> T {
-            await acquire()
+        func run<T>(priority: TaskPriority, _ body: @Sendable () async -> T) async -> T {
+            await acquire(priority: priority)
             let value = await body()
             release()
             return value
         }
     }
 
-    private static let rawGate = ConcurrencyGate(limit: 2)
+    /// 640 px 预加载：并发 2，避免整批后台任务拖慢首屏。
+    private static let thumbGate = ConcurrencyGate(limit: 2)
+    /// 清晰预览：独立并发 2，只服务当前可见图格。
+    private static let previewGate = ConcurrencyGate(limit: 2)
 
     private static let decodeQueue = DispatchQueue(
         label: "picpicker.thumbnail.decode",
@@ -259,7 +286,10 @@ final class ThumbnailStore: ObservableObject {
         attributes: .concurrent
     )
 
-    private static func decodeOffQueue(_ url: URL, maxPixel: Int) async -> NSImage? {
+    private static func decodeOffQueue(
+        _ url: URL,
+        maxPixel: Int
+    ) async -> NSImage? {
         await withCheckedContinuation { continuation in
             decodeQueue.async {
                 continuation.resume(returning: decode(url, maxPixel: maxPixel))
@@ -272,7 +302,7 @@ final class ThumbnailStore: ObservableObject {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, options as CFDictionary) else {
             return nil
         }
-        // 优先使用相机写入的内嵌预览：45 MP NEF 从整幅 RAW 重解一张要 10–22 秒，
+        // 优先用相机写入的内嵌预览：45 MP NEF 从整幅 RAW 重解一张要 10–22 秒，
         // 内嵌预览只要 0.2–0.5 秒；只有文件没有预览时才回退到完整解码。
         let thumbnailOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageIfAbsent: true,

@@ -504,7 +504,13 @@ struct ReviewTile: View {
         VStack(alignment: .center, spacing: 0) {
             ZStack {
                 Rectangle().fill(Color(nsColor: .quaternaryLabelColor).opacity(0.22))
-                ThumbnailView(record: record, side: nil, aspectRatio: nil, fitWithinFrame: true) { ratio in
+                ThumbnailView(
+                    record: record,
+                    side: nil,
+                    aspectRatio: nil,
+                    fitWithinFrame: true,
+                    targetPixel: previewPixelSize
+                ) { ratio in
                     imageAspectRatio = ratio
                 }
                 .opacity(isExcluded ? (isDissolved ? 0 : 0.28) : 1)
@@ -626,6 +632,17 @@ struct ReviewTile: View {
 
     private var tileScale: CGFloat {
         min(1, max(0.6, (thumbnailHeight + 24) / 300))
+    }
+
+    /// Retina 下按图格可用点数 ×2 请求；用图格尺寸而不是照片比例，
+    /// 避免横竖比回填后目标尺寸变化、同一张图解码两次。
+    private var previewPixelSize: Int {
+        let points = max(tileWidth, maxImageHeight)
+        // 下限 2400：低于这个值时 ImageIO 可能只返回相机的小预览，
+        // 放大到整格会明显发虚。
+        let raw = Int(min(4096, max(2400, points * 2)))
+        // 量化到 400 px 档位，避免宽高比回填后反复触发重新解码。
+        return ((raw + 399) / 400) * 400
     }
 }
 
