@@ -2,6 +2,19 @@ import CoreGraphics
 import Foundation
 import Vision
 
+/// 界面标题里的版本号只从 Info.plist 读，避免发版时散落在各处的字符串漏改。
+/// 命令行直接运行时没有 bundle 版本，退回源码里的默认值。
+enum AppVersion {
+    /// 与 `build_app.sh` 的 `VERSION` 保持一致；只影响未打包运行时的显示。
+    private static let fallback = "7.5"
+
+    static let displayName: String = {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let resolved = (version?.isEmpty == false) ? version! : fallback
+        return "Picpicker选片 V\(resolved)"
+    }()
+}
+
 struct Options {
     var folder: URL?
     var threshold: Double = 0.28

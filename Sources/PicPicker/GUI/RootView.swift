@@ -129,7 +129,7 @@ struct WelcomeView: View {
                     .font(.system(size: 54, weight: .light))
                     .foregroundStyle(.tint)
 
-                Text("Picpicker选片 V7.3")
+                Text(AppVersion.displayName)
                     .font(.system(size: 30, weight: .semibold, design: .rounded))
 
                 Text("本地识别重复与连拍，挑出每组最佳照片，按组重命名并打 Finder 标签")

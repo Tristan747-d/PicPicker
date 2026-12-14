@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 
 APP_NAME="PicPicker"
 BUNDLE_ID="com.tristan.picpicker"
-VERSION="7.3"
+VERSION="7.5"
 BUILD_NUMBER="1"
 
 echo "==> 编译 release"
@@ -55,7 +55,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>Picpicker选片</string>
-    <key>CFBundleDisplayName</key><string>Picpicker选片 V7.3</string>
+    <key>CFBundleDisplayName</key><string>Picpicker选片 V7.5</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
     <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>

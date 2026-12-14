@@ -23,7 +23,10 @@ enum ToneAnalyzer {
     /// 面积小的高光/暗部（灯光、反光、夜景天空）是正常画面，不参与判定。
     static let deadAreaThreshold = 0.35
     /// 只对超过这个比例的区域做 RAW 二次解码，避免拖慢整批扫描。
-    static let rawCandidateThreshold = 0.03
+    ///
+    /// 与 `deadAreaThreshold` 对齐：面积不到这里时，`isDeadWhite` / `isDeadBlack`
+    /// 一定是 false，多解码一次不会改变任何输出，纯属浪费。
+    static let rawCandidateThreshold = deadAreaThreshold
     /// -3 EV 下区域标准差低于该值，说明拉回来依然没有结构。
     static let flatSigma = 3.0
     /// 8 位图像没法二次解码，改用“未裁切部分是否还有细节”来判断：
@@ -82,12 +85,15 @@ enum ToneAnalyzer {
 
         let highlightNeeded = result.whiteFraction >= rawCandidateThreshold
         let shadowNeeded = result.blackFraction >= rawCandidateThreshold
-        let whiteSigma = highlightNeeded
-            ? rawStructure(url: url, width: width, height: height, kind: .highlight)
-            : nil
-        let blackSigma = shadowNeeded
-            ? rawStructure(url: url, width: width, height: height, kind: .shadow)
-            : nil
+        // 高光和阴影共用一次 0 EV 渲染。CIRAWFilter 的创建和 base 渲染都很贵，
+        // 分开算等于把同一张 RAW 解两遍。
+        let rawSigmas = rawStructure(
+            url: url,
+            highlight: highlightNeeded,
+            shadow: shadowNeeded
+        )
+        let whiteSigma = rawSigmas?.highlight
+        let blackSigma = rawSigmas?.shadow
         guard (!highlightNeeded || whiteSigma != nil),
               (!shadowNeeded || blackSigma != nil) else {
             // RAW 解码失败时退回保守判断：只按面积标记，不声称可恢复。
@@ -109,32 +115,67 @@ enum ToneAnalyzer {
         return result
     }
 
-    private enum Kind { case highlight, shadow }
+    private struct RawStructure {
+        var highlight: Double?
+        var shadow: Double?
+    }
 
-    /// 在 -3 EV（高光）或 +3 EV（阴影）下，检查可疑区域是否出现结构。
-    private static func rawStructure(url: URL, width: Int, height: Int, kind: Kind) -> Double? {
+    /// 一次创建 CIRAWFilter、一次渲染 0 EV 底图，再按需渲染 −3 EV / +3 EV。
+    /// 返回 nil 表示 RAW 整体解码失败。
+    private static func rawStructure(
+        url: URL,
+        highlight: Bool,
+        shadow: Bool
+    ) -> RawStructure? {
         guard let filter = CIRAWFilter(imageURL: url.standardizedFileURL) else { return nil }
         if #available(macOS 26.0, *) {
             filter.isHighlightRecoveryEnabled = true
         }
-        guard let base = filter.outputImage else { return nil }
+        guard let base = filter.outputImage,
+              let size = nativeSize(of: base),
+              // 0 EV 底图只渲染一次：它既是掩码来源，也是高光/阴影共用的参照。
+              let basePixels = nativePixels(from: base, size: size) else {
+            return nil
+        }
 
-        let exposure = kind == .highlight ? -3.0 : 3.0
+        var result = RawStructure()
+        if highlight {
+            result.highlight = structureSigma(
+                base: base,
+                basePixels: basePixels,
+                size: size,
+                exposure: -3.0,
+                isCandidate: { $0 >= whiteLevel }
+            )
+        }
+        if shadow {
+            result.shadow = structureSigma(
+                base: base,
+                basePixels: basePixels,
+                size: size,
+                exposure: 3.0,
+                isCandidate: { $0 <= blackLevel }
+            )
+        }
+        return result
+    }
+
+    /// 在指定的曝光偏移下，检查可疑区域是否出现结构。
+    private static func structureSigma(
+        base: CIImage,
+        basePixels: [UInt8],
+        size: (width: Int, height: Int),
+        exposure: Double,
+        isCandidate: (UInt8) -> Bool
+    ) -> Double? {
+        // 掩码来自 0 EV 底图，移位图在同一坐标系下渲染，两者天然对齐。
         let shifted = base.applyingFilter(
             "CIExposureAdjust",
             parameters: [kCIInputEVKey: exposure]
         )
-        guard let shiftedPixels = grayPixels(from: shifted, width: width, height: height) else {
+        guard let shiftedPixels = nativePixels(from: shifted, size: size) else {
             return nil
         }
-
-        // 用 0 EV 的渲染决定哪些像素可疑，保证掩码和移位后的图像对齐。
-        guard let basePixels = grayPixels(from: base, width: width, height: height) else {
-            return nil
-        }
-        let isCandidate: (UInt8) -> Bool = kind == .highlight
-            ? { $0 >= whiteLevel }
-            : { $0 <= blackLevel }
         return PixelMath.maskedStandardDeviation(
             shiftedPixels,
             mask: basePixels.map { isCandidate($0) ? 1 : 0 }
@@ -162,22 +203,39 @@ enum ToneAnalyzer {
         return ok ? pixels : nil
     }
 
-    private static func grayPixels(from image: CIImage, width: Int, height: Int) -> [UInt8]? {
-        // RAW 输出缓存整幅 45 MP 图会让 10 张照片的并发分析把内存推高到数百 MB。
-        // 只裁取用于 512 px 判定的中心区域，再按原比例缩放；换算方式与整图解码一致。
-        let extent = image.extent
-        let scaledWidth = Double(width) / Double(max(1, extent.width))
-        let scaledHeight = Double(height) / Double(max(1, extent.height))
-        let scale = max(CGFloat(scaledWidth), CGFloat(scaledHeight))
-        let workingScale = min(1, max(scale * 1.25, 1.0 / 128.0))
-        let workingExtent = CGRect(
-            x: extent.midX - extent.width * workingScale / 2,
-            y: extent.midY - extent.height * workingScale / 2,
-            width: extent.width * workingScale,
-            height: extent.height * workingScale
-        ).integral
-        guard let cgImage = context.createCGImage(image, from: workingExtent) else { return nil }
-        return grayPixels(from: cgImage, width: width, height: height)
+    private static func nativeSize(of image: CIImage) -> (width: Int, height: Int)? {
+        let extent = image.extent.integral
+        let width = Int(extent.width.rounded())
+        let height = Int(extent.height.rounded())
+        guard width > 0, height > 0 else { return nil }
+        return (width, height)
+    }
+
+    /// 按 RAW 原生分辨率渲染成 8 位灰度。
+    ///
+    /// 这里刻意不做任何缩放。`flatSigma` 是在原生分辨率上标定的，实测把同一张
+    /// 图降到 512 px 会让 σ 从 1.7 抬到 3.0、从 4.3 压到 2.9，直接翻转
+    /// “死黑 / 可保留”的判定。也不裁中心区域：死黑常贴在画面边缘，裁掉后掩码
+    /// 变空，`maskedStandardDeviation` 会返回 0 而误标死黑。
+    /// 代价是每次约 1–2 秒，所以只在裁切面积真正超过 `deadAreaThreshold` 时才调用。
+    private static func nativePixels(
+        from image: CIImage,
+        size: (width: Int, height: Int)
+    ) -> [UInt8]? {
+        var pixels = [UInt8](repeating: 0, count: size.width * size.height)
+        let rendered = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let base = buffer.baseAddress else { return false }
+            context.render(
+                image,
+                toBitmap: base,
+                rowBytes: size.width,
+                bounds: CGRect(x: 0, y: 0, width: size.width, height: size.height),
+                format: .L8,
+                colorSpace: CGColorSpaceCreateDeviceGray()
+            )
+            return true
+        }
+        return rendered ? pixels : nil
     }
 
     /// 去掉已经写到 255 / 0 的像素之后，剩下区域的归一化标准差。
