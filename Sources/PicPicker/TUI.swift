@@ -61,6 +61,7 @@ struct PreviewResult: Codable {
     let metrics: [PreviewMetric]
     let groups: [PreviewGroup]
     let skippedFiles: [String]
+    var reusedFromDisk: Int? = nil
 }
 
 struct PreviewExcluded: Codable {
@@ -109,6 +110,14 @@ struct PreviewMetric: Codable {
     let lumaStd: Double
     let aesthetics: Double?
     let exposure: Double
+    let score: Double
+    var objective: Double? = nil
+    var sceneFit: Double? = nil
+    var personal: Double? = nil
+    var scene: String? = nil
+    var action: Double? = nil
+    var moment: Double? = nil
+    var burstPhase: String? = nil
 }
 
 struct PreviewGroup: Codable {
@@ -121,7 +130,7 @@ struct PreviewGroup: Codable {
 struct PreviewFile: Codable {
     let from: String
     let to: String
-    let score: Double
+    var score: Double? = nil
     let aesthetics: Double?
     let sharpness: Double
     let exposure: Double
@@ -142,6 +151,11 @@ struct PreviewFile: Codable {
     let isRaw: Bool
     let camera: String?
     let lens: String?
+    var objective: Double? = nil
+    var personal: Double? = nil
+    var scene: String? = nil
+    var moment: Double? = nil
+    var burstPhase: String? = nil
 }
 
 enum Renderer {
@@ -180,7 +194,12 @@ enum Renderer {
                         blackClippedFraction: (record.blackClippedFraction * 10000).rounded() / 10000,
                         isRaw: record.isRaw,
                         camera: record.camera,
-                        lens: record.lens
+                        lens: record.lens,
+                        objective: (record.objectiveScore * 10).rounded() / 10,
+                        personal: record.personalScore.map { ($0 * 10).rounded() / 10 },
+                        scene: record.scene.displayName,
+                        moment: record.momentScore.map { ($0 * 10).rounded() / 10 },
+                        burstPhase: record.burstPhase?.rawValue
                     )
                 }
             )
@@ -221,7 +240,8 @@ enum Renderer {
             yellowFlagged: yellowFlagged,
             metrics: metrics,
             groups: groups,
-            skippedFiles: skippedFiles
+            skippedFiles: skippedFiles,
+            reusedFromDisk: snapshot.reusedFromDisk
         )
     }
 
@@ -271,7 +291,15 @@ enum Renderer {
             focusRaw: focusRaw,
             lumaStd: lumaStd,
             aesthetics: aesthetics,
-            exposure: exposure
+            exposure: exposure,
+            score: (record.score * 1000).rounded() / 1000,
+            objective: (record.objectiveScore * 10).rounded() / 10,
+            sceneFit: (record.sceneFitScore * 10).rounded() / 10,
+            personal: record.personalScore.map { ($0 * 10).rounded() / 10 },
+            scene: record.scene.displayName,
+            action: (record.actionScore * 1000).rounded() / 1000,
+            moment: record.momentScore.map { ($0 * 10).rounded() / 10 },
+            burstPhase: record.burstPhase?.rawValue
         )
     }
 
@@ -334,9 +362,10 @@ enum Renderer {
                 let score = String(format: "%.3f", record.score)
                 let exposure = String(format: "%.2f", record.exposure)
                 let sharpness = String(format: "%.2f", record.sharpness)
+                let scene = record.scene.displayName
                 Terminal.write(
                     "  \(prefix) \(record.sortKey) → \(record.plannedDisplayPath)\(suffix)"
-                        + "\(Ansi.dim)  评分 \(score) · 曝光 \(exposure) · 对焦 \(sharpness)\(Ansi.reset)\n"
+                        + "\(Ansi.dim)  评分 \(score) · \(scene) · 曝光 \(exposure) · 对焦 \(sharpness)\(Ansi.reset)\n"
                 )
             }
         }
@@ -369,8 +398,9 @@ enum Renderer {
 
 enum TUI {
     static func runMain(model: AppModel, options: Options) -> Int32 {
-        if !isInteractive {
-            return runPiped(model: model)
+        // `--stats` / `--export-xmp` 是批处理命令，即使从终端启动也不该停在 TUI。
+        if !isInteractive || options.statistics || options.exportXMP {
+            return runPiped(model: model, exportXMP: options.exportXMP, statistics: options.statistics)
         }
 
         let rawTerminal = RawTerminal()
@@ -579,6 +609,12 @@ enum TUI {
                 _ = Key.read()
                 Terminal.write(Ansi.hideCursor)
                 lastDrawn = ""
+            case .character("p"):
+                if snapshot.stage == .reviewing,
+                   snapshot.groups.indices.contains(selectedGroup) {
+                    preferenceOverlay(model: model, group: snapshot.groups[selectedGroup])
+                    lastDrawn = ""
+                }
             case .character("q"):
                 return snapshot.stage == .reviewing || snapshot.stage == .finished ? 0 : 130
             default:
@@ -587,7 +623,7 @@ enum TUI {
         }
     }
 
-    static func runPiped(model: AppModel) -> Int32 {
+    static func runPiped(model: AppModel, exportXMP: Bool = false, statistics: Bool = false) -> Int32 {
         var finalSnapshot: AppModel.Snapshot?
 
         while true {
@@ -614,6 +650,36 @@ enum TUI {
         if case .failed(let message) = finalSnapshot.stage {
             FileHandle.standardError.write(Data("错误: \(message)\n".utf8))
             return 1
+        }
+        if statistics {
+            let stats = StatisticsBuilder.build(
+                records: finalSnapshot.records,
+                groups: finalSnapshot.groups
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? encoder.encode(StatisticsExport(stats)),
+               let text = String(data: data, encoding: .utf8) {
+                writeStdout(text + "\n")
+            }
+            return 0
+        }
+        if exportXMP, let folder = finalSnapshot.folder {
+            do {
+                let report = try XMPExporter.export(
+                    folder: folder,
+                    groups: finalSnapshot.baseGroups,
+                    records: finalSnapshot.records
+                )
+                writeStdout("XMP：写入 \(report.written) 个，跳过 \(report.skipped) 个。\n")
+                for failure in report.failures {
+                    writeStdout("  - \(failure)\n")
+                }
+            } catch {
+                FileHandle.standardError.write(Data("XMP 导出失败: \(error.localizedDescription)\n".utf8))
+                return 1
+            }
+            return 0
         }
         Renderer.report(finalSnapshot, json: model.jsonOutput)
         return finalSnapshot.stage == .finished ? 0 : 0
@@ -731,10 +797,66 @@ enum TUI {
         }
     }
 
+    /// 偏好学习：终端里做一次二选一，只影响个人偏好分。
+    static func preferenceOverlay(model: AppModel, group: PhotoGroup) {
+        guard let pair = PreferencePairing.pair(in: group) else { return }
+        let first = pair.0
+        let second = pair.1
+        let width = Terminal.width
+        let height = Terminal.height
+        let rows = max(4, height / 2 - 6)
+        let columns = max(20, min(width - 6, rows * 2))
+        let left = ImagePreview.render(url: first.url, columns: columns, rows: rows) ?? []
+        let right = ImagePreview.render(url: second.url, columns: columns, rows: rows) ?? []
+
+        var body: [String] = []
+        body.append("  \(Ansi.bold)你更喜欢哪一张？\(Ansi.reset)")
+        body.append("")
+        body.append("  \(Ansi.cyan)[1]\(Ansi.reset) \(first.plannedDisplayPath)")
+        body.append("  \(Ansi.cyan)[2]\(Ansi.reset) \(second.plannedDisplayPath)")
+        body.append("")
+        for (line, _) in zip(left.prefix(rows), right.prefix(rows)) {
+            body.append(line)
+        }
+        let frame = Layout.frame(
+            title: "PicPicker · 偏好学习",
+            subtitle: "已学习 \(model.preferenceCount) 次",
+            body: body,
+            footer: "\(Ansi.bold)1/2\(Ansi.reset) 选择  \(Ansi.bold)Esc\(Ansi.reset) 跳过  "
+                + "\(Ansi.gray)只影响个人偏好分，不改客观质量分\(Ansi.reset)",
+            width: width
+        )
+        Terminal.home()
+        Terminal.write(frame)
+        guard let key = Key.read() else { return }
+        switch key {
+        case .character("1"):
+            model.recordPreference(winner: first, loser: second)
+        case .character("2"):
+            model.recordPreference(winner: second, loser: first)
+        default:
+            break
+        }
+        Terminal.clear()
+    }
+
     private static func scoreLine(_ record: ImageRecord) -> String {
         var parts = ["评分 \(String(format: "%.3f", record.score))"]
+        parts.append(record.scene.displayName)
+        if let breakdown = record.breakdown {
+            parts.append("客观 \(Int(breakdown.objective.rounded()))")
+            if let personal = breakdown.personal {
+                parts.append("个人 \(Int(personal.rounded()))")
+            }
+        }
         if let aesthetics = record.aesthetics {
             parts.append("美学 \(String(format: "%.2f", aesthetics))")
+        }
+        if let moment = record.momentScore {
+            parts.append("瞬间 \(Int(moment.rounded()))")
+        }
+        if let phase = record.burstPhase {
+            parts.append(phase.rawValue)
         }
         if let face = record.faceQuality {
             parts.append("人像 \(record.faceCount)人/\(String(format: "%.2f", face))")
@@ -989,7 +1111,7 @@ enum GroupListScreen {
         case .reviewing:
             footer = "\(Ansi.bold)↑↓\(Ansi.reset) 切换组  \(Ansi.bold)←→ / +-\(Ansi.reset) 阈值  "
                 + "\(Ansi.bold)[ ]\(Ansi.reset) 改最佳  \(Ansi.bold)x\(Ansi.reset) 排除  \(Ansi.bold)s\(Ansi.reset) 跳过组  "
-                + "\(Ansi.bold)v\(Ansi.reset) 大图  \(Ansi.bold)f\(Ansi.reset) Finder  \(Ansi.bold)o\(Ansi.reset) 打开  "
+                + "\(Ansi.bold)v\(Ansi.reset) 大图  \(Ansi.bold)p\(Ansi.reset) 偏好  \(Ansi.bold)f\(Ansi.reset) Finder  \(Ansi.bold)o\(Ansi.reset) 打开  "
                 + "\(Ansi.bold)Enter\(Ansi.reset) 执行  \(Ansi.bold)d\(Ansi.reset) 试运行  \(Ansi.bold)Esc\(Ansi.reset) 退出"
         case .applying:
             footer = "\(Ansi.green)\(snapshot.progressNote)\(Ansi.reset)"

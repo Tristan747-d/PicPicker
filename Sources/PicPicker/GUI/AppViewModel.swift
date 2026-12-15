@@ -17,6 +17,8 @@ struct ReviewFilter: Equatable {
     }
 
     var mode: Mode = .all
+    /// 场景筛选；nil 表示不按场景过滤。
+    var scene: SceneKind?
     var minRating = 0
     var onlyUnrated = false
 }
@@ -47,7 +49,17 @@ final class AppViewModel: ObservableObject {
     @Published var folder: URL?
     @Published var selectedGroupID: Int?
     /// 鼠标悬停的照片；右侧 EXIF 栏跟随它实时变化。
-    @Published var hoveredRecord: ImageRecord?
+    @Published var hoveredRecord: ImageRecord? {
+        didSet {
+            // 鼠标离开画布去侧栏操作时，悬停会变成 nil；侧栏保留最后一张，
+            // 否则评分卡和按钮会在指针移动途中消失。
+            if let hoveredRecord {
+                inspectedRecord = hoveredRecord
+            }
+        }
+    }
+    /// 侧栏当前显示的照片。与 `hoveredRecord` 分开，避免离开图片就清空。
+    @Published private(set) var inspectedRecord: ImageRecord?
     /// 点击或悬停后，供键盘快捷键稳定操作的照片。
     @Published var focusedRecord: ImageRecord?
     @Published private(set) var dissolvedRecordIDs: Set<ObjectIdentifier> = []
@@ -89,6 +101,15 @@ final class AppViewModel: ObservableObject {
     @Published var showOverview = false
     @Published var filter = ReviewFilter()
     @Published var lastSelectedRecordID: ObjectIdentifier?
+    /// 偏好学习：当前待比较的一对照片；nil 表示不在比较模式。
+    @Published var preferencePair: (ImageRecord, ImageRecord)?
+    /// 本轮学习队列：进入学习模式时冻结，选一对少一对。
+    @Published private(set) var preferenceQueue: [(ImageRecord, ImageRecord)] = []
+    @Published private(set) var preferenceCompleted = 0
+    @Published private(set) var preferenceTotal = 0
+    @Published var showStatistics = false
+    @Published var statusBanner: String?
+    @Published private(set) var recentProjects: [ProjectManifest] = []
 
     private let model: AppModel
     private var ticker: AnyCancellable?
@@ -111,6 +132,11 @@ final class AppViewModel: ObservableObject {
         let stored = UserDefaults.standard.object(forKey: "PicPicker.useSceneAdaptation") as? Bool ?? true
         model.groupingProfile.sceneAdaptation = stored
         startTicking()
+        reloadRecentProjects()
+    }
+
+    func reloadRecentProjects() {
+        recentProjects = Array(ProjectStore.all().prefix(5))
     }
 
     // MARK: - 生命周期
@@ -341,6 +367,7 @@ final class AppViewModel: ObservableObject {
         withAnimation(.snappy(duration: 0.32)) {
             selectedGroupID = group.id
             hoveredRecord = nil
+            inspectedRecord = nil
             focusedRecord = nil
         }
     }
@@ -352,12 +379,14 @@ final class AppViewModel: ObservableObject {
         withAnimation(.snappy(duration: 0.32)) {
             selectedGroupID = groups[next].id
             hoveredRecord = nil
+            inspectedRecord = nil
             focusedRecord = nil
         }
     }
 
     func focus(_ record: ImageRecord) {
         focusedRecord = record
+        inspectedRecord = record
     }
 
     var keyboardTargetRecord: ImageRecord? {
@@ -374,6 +403,11 @@ final class AppViewModel: ObservableObject {
         }
         guard let focusedRecord, group.records.contains(where: { $0 === focusedRecord }) else { return nil }
         return focusedRecord
+    }
+
+    /// 顶栏评分数跟随当前照片：悬停优先，其次侧栏锁定/键盘焦点。
+    var scoreFocusRecord: ImageRecord? {
+        hoveredRecord ?? inspectedRecord ?? keyboardTargetRecord
     }
 
     func keep(_ record: ImageRecord, additive: Bool = false) {
@@ -424,6 +458,90 @@ final class AppViewModel: ObservableObject {
         guard !records.isEmpty else { return }
         model.setRating(records, to: rating)
         refresh()
+    }
+
+    var statistics: StatisticsSnapshot {
+        StatisticsBuilder.build(records: snapshot.records, groups: snapshot.baseGroups)
+    }
+
+    // MARK: - 偏好学习
+
+    var preferenceReady: Bool { PreferenceModel.shared.isTrained }
+    var preferenceComparisonCount: Int { PreferenceModel.shared.comparisonCount }
+
+    /// 从当前组（或全批）挑一对，进入二选一。
+    func startPreferenceComparison() {
+        guard preferencePair == nil else { return }
+        let queue = Self.preferenceQueue(for: groups)
+        guard !queue.isEmpty else {
+            statusMessage = "当前没有可比较的照片对"
+            return
+        }
+        preferenceQueue = queue
+        preferenceTotal = queue.count
+        preferenceCompleted = 0
+        preferencePair = queue[0]
+        statusMessage = "连续学习 \(queue.count) 组，按 Esc 随时结束"
+    }
+
+    func choosePreferred(_ record: ImageRecord) {
+        guard let pair = preferencePair else { return }
+        let loser = record === pair.0 ? pair.1 : pair.0
+        guard record !== loser else { return }
+        model.recordPreference(winner: record, loser: loser)
+        preferenceCompleted += 1
+        advancePreferenceQueue()
+        statusMessage = preferencePair == nil
+            ? "本轮学习完成（累计 \(model.preferenceCount) 次）"
+            : "已学习 \(preferenceCompleted)/\(preferenceTotal)，累计 \(model.preferenceCount) 次"
+        refresh()
+    }
+
+    func dismissPreferenceComparison() {
+        preferencePair = nil
+        preferenceQueue = []
+        preferenceCompleted = 0
+        preferenceTotal = 0
+    }
+
+    /// 选完当前对后，自动进入下一对；队列空了才关闭。
+    private func advancePreferenceQueue() {
+        preferenceQueue.removeFirst()
+        preferencePair = preferenceQueue.first
+    }
+
+    /// 每组最多取一对，避免同一组反复出现；全部组打乱后顺序学习。
+    private static func preferenceQueue(for groups: [PhotoGroup]) -> [(ImageRecord, ImageRecord)] {
+        groups
+            .filter { $0.records.count > 1 && $0.id != 0 && !$0.isReviewBatch }
+            .shuffled()
+            .compactMap { PreferencePairing.pair(in: $0) }
+    }
+
+    // MARK: - 工作流导出
+
+    func exportXMP() {
+        guard let folder = snapshot.folder ?? folder else { return }
+        do {
+            let report = try XMPExporter.export(folder: folder, groups: snapshot.baseGroups, records: snapshot.records)
+            statusBanner = "已写入 \(report.written) 个 XMP，跳过 \(report.skipped) 个"
+        } catch {
+            statusBanner = "XMP 导出失败：\(error.localizedDescription)"
+        }
+    }
+
+    func exportSelectionList() {
+        guard let folder = snapshot.folder ?? folder else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "选片清单.csv"
+        panel.directoryURL = folder
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try SelectionExporter.writeCSV(url: url, groups: groups, records: snapshot.records)
+            statusBanner = "选片清单已保存"
+        } catch {
+            statusBanner = "清单导出失败：\(error.localizedDescription)"
+        }
     }
 
     func rateKeyboardTarget(_ rating: Int) {
@@ -554,6 +672,7 @@ final class AppViewModel: ObservableObject {
             }
             if filter.minRating > 0, record.rating < filter.minRating { return false }
             if filter.onlyUnrated, record.rating != 0 { return false }
+            if let scene = filter.scene, record.scene != scene { return false }
             return true
         }
     }
@@ -607,6 +726,7 @@ final class AppViewModel: ObservableObject {
         clearSelection()
         selectedGroupID = group.id
         hoveredRecord = nil
+        inspectedRecord = nil
         focusedRecord = record
     }
 
@@ -661,6 +781,7 @@ final class AppViewModel: ObservableObject {
             withAnimation(.snappy(duration: 0.32)) {
                 self.selectedGroupID = nextID
                 self.hoveredRecord = nil
+                self.inspectedRecord = nil
                 self.focusedRecord = nil
             }
         }

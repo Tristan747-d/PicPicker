@@ -23,6 +23,8 @@ final class AppModel: @unchecked Sendable {
         /// 人像分组这一步是否超过了 3 秒（界面据此提示 `--no-people`）。
         var peopleSlow: Bool
         var isPreview: Bool
+        /// 本次扫描复用的磁盘缓存张数。
+        var reusedFromDisk: Int
     }
 
     private let lock = NSLock()
@@ -52,6 +54,8 @@ final class AppModel: @unchecked Sendable {
     private var baseGroups: [PhotoGroup] = []
     /// 跟随 RAW 改名的同名 JPG，不参与评分和分组。
     private var rawCompanions: [ImageRecord] = []
+    /// 本次扫描从磁盘缓存复用的照片数，用于界面提示“增量扫描”。
+    private var reusedFromDisk = 0
     var autoApply: Bool
     var jsonOutput: Bool
     var dryRun: Bool
@@ -67,6 +71,8 @@ final class AppModel: @unchecked Sendable {
     /// 参与选片的照片少于这个数时跳过人像分组：模型冷启动的开销在小批量上摊不薄。
     static let peopleMinimumPhotos = 30
     private var isPreview = false
+    /// 分析期间持有系统活动断言，避免切到别的 App 后被 App Nap 降速或自动终止。
+    private var backgroundActivity: NSObjectProtocol?
 
     init(
         threshold: Double,
@@ -114,7 +120,8 @@ final class AppModel: @unchecked Sendable {
             progressNote: progressNote,
             visionNote: visionNote,
             peopleSlow: peopleSeconds > 3,
-            isPreview: isPreview
+            isPreview: isPreview,
+            reusedFromDisk: reusedFromDisk
         )
     }
 
@@ -154,6 +161,7 @@ final class AppModel: @unchecked Sendable {
 
     func start(folder: URL) {
         setFolder(folder)
+        beginBackgroundActivity()
         let generation: Int = mutateReturning {
             self.runGeneration += 1
             return self.runGeneration
@@ -180,18 +188,36 @@ final class AppModel: @unchecked Sendable {
                         self.endedAt = Date()
                     }
                 }
-                guard !urls.isEmpty else { return }
+                guard !urls.isEmpty else {
+                    self.endBackgroundActivity()
+                    return
+                }
 
                 let previous = self.mutateReturning { self.lastRecords }
-                let analyzed = await ImageAnalyzer.analyzeAll(urls: urls, cached: previous) { completed, name in
+                let diskCached = AnalysisCacheStore.shared.loadRecords(folder: folder)
+                let mergedCache = Self.mergeCache(previous, diskCached)
+                self.mutate {
+                    self.reusedFromDisk = diskCached.count
+                    self.progressNote = diskCached.isEmpty
+                        ? "提取指纹 · 美学评分 · EXIF/ISO · 对焦/曝光 · 死黑死白"
+                        : "增量扫描：复用 \(diskCached.count) 张上次结果"
+                }
+                let analyzed = await ImageAnalyzer.analyzeAll(
+                    urls: urls,
+                    cached: mergedCache,
+                    root: folder,
+                    progressCache: { snapshot in
+                        AnalysisCacheStore.shared.save(folder: folder, records: snapshot)
+                    }
+                ) { completed, name in
                     self.mutate {
                         guard self.runGeneration == generation else { return }
                         self.completed = completed
                         self.currentName = name
-                        self.progressNote = "提取指纹 · 美学评分 · EXIF/ISO · 对焦/曝光 · 死黑死白"
                     }
                 }
                 guard self.isCurrent(generation) else { return }
+                AnalysisCacheStore.shared.save(folder: folder, records: analyzed, force: true)
 
                 await self.reviewDocumentFlags(analyzed)
                 guard self.isCurrent(generation) else { return }
@@ -364,6 +390,13 @@ final class AppModel: @unchecked Sendable {
                     self.endedAt = Date()
                     self.progressNote = ""
                 }
+                self.endBackgroundActivity()
+                ProjectStore.update(
+                    folder: folder,
+                    records: ordered + companions,
+                    groups: grouped,
+                    stage: "reviewing"
+                )
 
                 if self.autoApply {
                     self.beginApply(preview: false)
@@ -378,6 +411,7 @@ final class AppModel: @unchecked Sendable {
                 }
             } catch {
                 guard self.isCurrent(generation) else { return }
+                self.endBackgroundActivity()
                 self.fail(error.localizedDescription)
             }
         }
@@ -404,7 +438,18 @@ final class AppModel: @unchecked Sendable {
         return RawPairing.Split(urls: urls, companions: companions)
     }
 
+    /// 内存缓存优先；磁盘缓存只补内存里没有、或内存结果已过期的照片。
+    private static func mergeCache(_ memory: [ImageRecord], _ disk: [ImageRecord]) -> [ImageRecord] {
+        var merged = Dictionary(memory.map { ($0.url.standardizedFileURL.path, $0) },
+                                uniquingKeysWith: { first, _ in first })
+        for record in disk where merged[record.url.standardizedFileURL.path] == nil {
+            merged[record.url.standardizedFileURL.path] = record
+        }
+        return Array(merged.values)
+    }
+
     func cancel() {
+        endBackgroundActivity()
         mutate {
             runGeneration += 1
             stage = .menu
@@ -511,8 +556,18 @@ final class AppModel: @unchecked Sendable {
                 companion.groupID = group.id
             }
         }
-        _ = FileActions.plannedNames(for: refined, companions: rawCompanions)
-        return refined
+        var result = refined
+        for offset in result.indices {
+            let memberIDs = Set(result[offset].originalRecords.map(ObjectIdentifier.init))
+            if let original = groups.first(where: { group in
+                !memberIDs.isDisjoint(with: group.records.map(ObjectIdentifier.init))
+            }) {
+                result[offset].burstAnalysis = original.burstAnalysis
+                result[offset].recommendedWinner = original.recommendedWinner ?? original.winner
+            }
+        }
+        _ = FileActions.plannedNames(for: result, companions: rawCompanions)
+        return result
     }
 
     /// 把 RAW 的配对 JPG 建成跟随记录：继承排序位置与组号，但自己不参与选片。
@@ -643,6 +698,43 @@ final class AppModel: @unchecked Sendable {
             recordPersisted(records)
         }
         savePersistedSessions()
+    }
+
+    /// 偏好学习：记录一次“我更喜欢哪张”，并立即重新打分。
+    func recordPreference(winner: ImageRecord, loser: ImageRecord) {
+        PreferenceModel.shared.record(winner: winner, loser: loser)
+        mutate {
+            for record in records where record.isAnalyzed && !record.isCompanion {
+                guard let group = baseGroups.first(where: { group in
+                    group.records.contains { $0 === record }
+                }) else { continue }
+                let maxSharpness = group.records.map(\.sharpnessRaw).max() ?? 0
+                let relative = maxSharpness > 0
+                    ? clamp(sqrt(record.sharpnessRaw / maxSharpness))
+                    : record.sharpness
+                var breakdown = Scoring.evaluate(
+                    record,
+                    scene: record.scene,
+                    relativeSharpness: relative,
+                    personal: PreferenceModel.shared.score(for: record)
+                )
+                if record.isUtility {
+                    breakdown.final = max(0, breakdown.final - 15)
+                }
+                record.breakdown = breakdown
+                record.objectiveScore = breakdown.objective
+                record.sceneFitScore = breakdown.sceneFit
+                record.personalScore = breakdown.personal
+                record.score = clamp(breakdown.final / 100)
+                record.selectionScore = record.score
+            }
+            regenerateGroups()
+        }
+        savePersistedSessions()
+    }
+
+    var preferenceCount: Int {
+        PreferenceModel.shared.comparisonCount
     }
 
     func batchExclude(_ records: [ImageRecord]) {
@@ -837,6 +929,7 @@ final class AppModel: @unchecked Sendable {
     }
 
     func fail(_ message: String) {
+        endBackgroundActivity()
         mutate {
             self.stage = .failed(message)
             self.errorMessage = message
@@ -902,5 +995,24 @@ final class AppModel: @unchecked Sendable {
         lock.lock()
         block()
         lock.unlock()
+    }
+
+    private func beginBackgroundActivity() {
+        guard backgroundActivity == nil else { return }
+        backgroundActivity = ProcessInfo.processInfo.beginActivity(
+            options: [
+                .userInitiated,
+                .idleSystemSleepDisabled,
+                .automaticTerminationDisabled,
+                .suddenTerminationDisabled
+            ],
+            reason: "PicPicker 正在分析照片"
+        )
+    }
+
+    private func endBackgroundActivity() {
+        guard let token = backgroundActivity else { return }
+        ProcessInfo.processInfo.endActivity(token)
+        backgroundActivity = nil
     }
 }

@@ -103,9 +103,9 @@ var folder = options.folder
 // `--video` 模式不需要 AppModel；用 `if videoPath == nil` 判断后直接退出。
 let model = AppModel(
     threshold: options.threshold,
-    autoApply: options.apply || (!isInteractiveTerminal && !options.dryRun),
+    autoApply: options.apply || (!isInteractiveTerminal && !options.dryRun && !options.exportXMP && !options.statistics),
     jsonOutput: options.json,
-    dryRun: options.dryRun,
+    dryRun: options.dryRun || options.exportXMP || options.statistics,
     preferRaw: options.preferRaw,
     cameraBlur: !options.globalBlur,
     visionConfiguration: options.vlmEndpoint.map {
@@ -146,6 +146,17 @@ if options.undo {
         FileHandle.standardError.write(Data("撤销失败: \(error.localizedDescription)\n".utf8))
         exit(1)
     }
+    exit(0)
+}
+
+if options.clearCache {
+    guard let folder = folder else {
+        FileHandle.standardError.write(Data("--clear-cache 需要 --folder 指定文件夹\n".utf8))
+        exit(2)
+    }
+    AnalysisCacheStore.shared.clear(folder: folder)
+    try? FileManager.default.removeItem(at: ProjectPaths.projectURL(for: folder))
+    writeStdout("已清空 \(folder.lastPathComponent) 的分析缓存。\n")
     exit(0)
 }
 

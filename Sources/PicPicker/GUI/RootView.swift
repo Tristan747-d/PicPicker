@@ -45,6 +45,30 @@ struct RootView: View {
                 .disabled(model.snapshot.stage != .reviewing && model.snapshot.stage != .finished)
                 .help("所有照片与筛选")
 
+                Button {
+                    model.startPreferenceComparison()
+                } label: {
+                    Label("二选一", systemImage: "rectangle.split.2x1")
+                }
+                .disabled(model.snapshot.stage != .reviewing && model.snapshot.stage != .finished)
+                .help("比较两张照片，让 PicPicker 学习你的审美（L，连续学习直到整批完成）")
+
+                Button {
+                    model.showStatistics.toggle()
+                } label: {
+                    Label("统计", systemImage: "chart.bar.xaxis")
+                }
+                .disabled(model.snapshot.stage != .reviewing && model.snapshot.stage != .finished)
+                .help("项目统计与器材分析")
+
+                Menu {
+                    Button("导出 XMP sidecar") { model.exportXMP() }
+                    Button("导出选片清单 CSV") { model.exportSelectionList() }
+                } label: {
+                    Label("导出", systemImage: "square.and.arrow.up")
+                }
+                .disabled(model.snapshot.stage != .reviewing && model.snapshot.stage != .finished)
+
                 if isBusy {
                     Button {
                         model.cancel()
@@ -98,6 +122,31 @@ struct RootView: View {
         } message: {
             Text(model.trashResultMessage ?? "")
         }
+        .sheet(isPresented: $model.showStatistics) {
+            StatisticsView()
+                .environmentObject(model)
+        }
+        .sheet(isPresented: Binding(
+            get: { model.preferencePair != nil },
+            set: { if !$0 { model.dismissPreferenceComparison() } }
+        )) {
+            PreferenceComparisonView()
+                .environmentObject(model)
+        }
+        .overlay(alignment: .bottom) {
+            if let banner = model.statusBanner {
+                Text(banner)
+                    .font(.callout)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.bottom, 16)
+                    .task {
+                        try? await Task.sleep(nanoseconds: 3_500_000_000)
+                        if model.statusBanner == banner { model.statusBanner = nil }
+                    }
+            }
+        }
     }
 
     private var isBusy: Bool {
@@ -147,6 +196,31 @@ struct WelcomeView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .keyboardShortcut(.defaultAction)
+
+                if !model.recentProjects.isEmpty {
+                    VStack(spacing: 4) {
+                        Text("最近项目")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ForEach(model.recentProjects, id: \.folder) { project in
+                            Button {
+                                model.open(folder: URL(fileURLWithPath: project.folder, isDirectory: true))
+                            } label: {
+                                HStack {
+                                    Image(systemName: "clock.arrow.circlepath")
+                                    Text(URL(fileURLWithPath: project.folder).lastPathComponent)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("\(project.analyzedCount) 张")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .frame(width: 280)
+                            }
+                            .buttonStyle(.link)
+                        }
+                    }
+                }
 
                 Text("也可以把文件夹拖到这里")
                     .font(.caption)
@@ -246,6 +320,12 @@ struct ReviewView: View {
             guard event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
                   !(event.window is QLPreviewPanel) else { return event }
 
+            // 菜单里的 VLM 地址/模型名输入框获得焦点时，字母键必须交给文本框。
+            if let responder = event.window?.firstResponder,
+               responder is NSTextView || responder is NSTextField {
+                return event
+            }
+
             switch event.keyCode {
             case 123:
                 guard !model.showOverview else { return event }
@@ -266,6 +346,10 @@ struct ReviewView: View {
             guard let key = event.charactersIgnoringModifiers?.lowercased() else { return event }
             if key == "g" {
                 model.toggleOverview()
+                return nil
+            }
+            if key == "l" {
+                model.startPreferenceComparison()
                 return nil
             }
             guard !model.showOverview, let record = model.keyboardTargetRecord else { return event }
@@ -526,6 +610,14 @@ struct StageBanner: View {
                     }
                 }
 
+                if model.snapshot.stage == .reviewing || model.snapshot.stage == .finished,
+                   let record = model.scoreFocusRecord {
+                    Divider()
+                        .frame(height: 38)
+                        .padding(.horizontal, 4)
+                    SinglePhotoScoreBar(record: record)
+                }
+
                 Spacer(minLength: 12)
 
                 if model.snapshot.stage == .reviewing || model.snapshot.stage == .finished {
@@ -539,6 +631,16 @@ struct StageBanner: View {
                         StatChip(title: "红标", value: "\(summary.redFlagged)", tint: .red)
                         StatChip(title: "黄标", value: "\(summary.yellowFlagged)", tint: .orange)
                         StatChip(title: "虚焦", value: "\(summary.blurry)", tint: .brown)
+                        if model.snapshot.reusedFromDisk > 0 {
+                            StatChip(title: "增量复用", value: "\(model.snapshot.reusedFromDisk)", tint: .teal)
+                        }
+                    }
+                    if let record = model.scoreFocusRecord {
+                        Divider()
+                            .frame(height: 34)
+                            .padding(.horizontal, 2)
+                        EvaluationSummary(record: record)
+                            .transition(.opacity)
                     }
                 }
             }
@@ -609,6 +711,140 @@ struct StatChip: View {
     }
 }
 
+/// 顶栏中间靠右的评价摘要：只搬文字结论，不加新的统计数字。
+struct EvaluationSummary: View {
+    let record: ImageRecord
+
+    private var lines: [(text: String, icon: String, tint: Color)] {
+        var result: [(String, String, Color)] = []
+        if let explanation = record.scoreExplanation {
+            for text in explanation.positives.prefix(2) {
+                result.append((text, "checkmark.circle.fill", .green))
+            }
+            for text in explanation.negatives.prefix(2) {
+                result.append((text, "exclamationmark.circle.fill", .orange))
+            }
+        }
+        if result.isEmpty, let composition = record.composition {
+            for note in composition.notes.prefix(2) {
+                result.append((note, "crop", .secondary))
+            }
+        }
+        return result
+    }
+
+    var body: some View {
+        let shown = Array(lines.prefix(3))
+        let font = fontSize(for: shown.count)
+        VStack(alignment: .leading, spacing: shown.count <= 1 ? 0 : (shown.count == 2 ? 5 : 4)) {
+            ForEach(Array(shown.enumerated()), id: \.offset) { _, line in
+                Label(line.text, systemImage: line.icon)
+                    .font(.system(size: font, weight: .medium))
+                    .foregroundStyle(line.tint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: 280, alignment: .leading)
+        .help(record.scoreExplanation?.headline ?? record.scene.displayName)
+    }
+
+    /// 行数越少字号越大，三行时自动收一档，始终与顶栏数字同高。
+    private func fontSize(for count: Int) -> CGFloat {
+        switch count {
+        case 0: return 12
+        case 1: return 15
+        case 2: return 13
+        default: return 11.5
+        }
+    }
+}
+
+/// 顶栏左侧的单张评分：客观 / 场景 / 个人 / 最终，四项并排。
+struct SinglePhotoScoreBar: View {
+    let record: ImageRecord
+    @State private var showRegions = false
+
+    private var breakdown: QualityBreakdown {
+        record.breakdown ?? Scoring.evaluate(record, scene: record.scene)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 16) {
+            item("客观质量", value: breakdown.objective, tint: .blue)
+            item("场景适配", value: breakdown.sceneFit, tint: .teal)
+            item("个人偏好", value: breakdown.personal, tint: .purple)
+            item("最终排序", value: breakdown.final, tint: .green)
+            Button {
+                showRegions.toggle()
+            } label: {
+                Label("区域", systemImage: "scope")
+                    .font(.caption2)
+            }
+            .buttonStyle(.link)
+            .help("显示算法区域")
+            .popover(isPresented: $showRegions, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("算法关注区域")
+                        .font(.headline)
+                    Text("绿框：主体 / 人脸；黄框：建议裁切")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    RegionThumbnail(record: record)
+                        .frame(width: 460, height: 340)
+                }
+                .padding(14)
+            }
+            }
+            HStack(spacing: 5) {
+                Image(systemName: sceneIcon)
+                Text(record.scene.displayName)
+                if let moment = record.momentScore {
+                    Text("· 瞬间 \(Int(moment.rounded()))")
+                }
+                if let burst = record.burstPhase {
+                    Text("· \(burst.rawValue)")
+                }
+            }
+            .font(.system(size: 9.5))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+        .frame(minWidth: 250, alignment: .leading)
+    }
+
+    private var sceneIcon: String {
+        switch record.scene {
+        case .portrait, .groupPortrait: return "person.crop.rectangle"
+        case .sports: return "figure.run"
+        case .event: return "theatermasks"
+        case .landscape: return "mountain.2"
+        case .stillLife: return "cube"
+        case .night: return "moon.stars"
+        case .backlit: return "sun.haze"
+        case .document: return "doc.text"
+        case .unknown: return "sparkles"
+        }
+    }
+
+    private func item(_ title: String, value: Double?, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(value.map { "\(Int($0.rounded()))" } ?? "—")
+                .font(.system(size: 20, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(tint)
+                .contentTransition(.numericText())
+            Text(title)
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+}
+
+/// 顶栏里的三层评分。数值直接跟随当前悬停/锁定照片，不占侧栏空间。
 /// 顶部统计条下方的组号与连拍状态，可左右切换组。
 struct GroupStrip: View {
     @EnvironmentObject private var model: AppViewModel
@@ -664,6 +900,15 @@ struct GroupStrip: View {
                         .padding(.vertical, 2)
                         .background(Color.orange.opacity(0.16), in: Capsule())
                         .foregroundStyle(.orange)
+                }
+                if let burst = group.burstAnalysis, burst.recommended.count > 1 {
+                    Label("建议留 \(burst.recommended.count) 张", systemImage: "square.stack.3d.up.fill")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.purple.opacity(0.16), in: Capsule())
+                        .foregroundStyle(.purple)
+                        .help(burst.notes.joined(separator: " · "))
                 }
             }
 

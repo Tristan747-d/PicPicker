@@ -8,10 +8,13 @@ struct InspectorPanel: View {
     @State private var loadedURL: URL?
 
     private var record: ImageRecord? {
-        model.hoveredRecord
+        model.hoveredRecord ?? model.inspectedRecord ?? model.keyboardTargetRecord
     }
 
     private var isHovering: Bool { model.hoveredRecord != nil }
+    private var isLocked: Bool {
+        model.hoveredRecord == nil && (model.inspectedRecord ?? model.keyboardTargetRecord) != nil
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -20,6 +23,10 @@ struct InspectorPanel: View {
                     .foregroundStyle(.secondary)
                 if isHovering {
                     Text("悬停照片信息")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                } else if isLocked {
+                    Text("已锁定 · 可移入侧栏操作")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
@@ -31,45 +38,53 @@ struct InspectorPanel: View {
             Divider()
 
             if let record {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(record.originalName)
-                                .font(.callout.weight(.semibold))
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(record.originalName)
+                            .font(.callout.weight(.semibold))
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                        if let target = record.targetName, target != record.originalName {
+                            Text(target)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                                 .lineLimit(nil)
                                 .fixedSize(horizontal: false, vertical: true)
-                                .textSelection(.enabled)
-                            if let target = record.targetName, target != record.originalName {
-                                Text(target)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                .lineLimit(nil)
-                                .fixedSize(horizontal: false, vertical: true)
-                            }
                         }
-
-                        if let exif {
-                            ShoulderInfoCard(exif: exif)
-                        } else {
-                            ProgressView()
-                                .controlSize(.small)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-
-                        StatusSection(record: record)
-
-                        HStack(spacing: 6) {
-                            Button {
-                                model.open(record)
-                            } label: {
-                                Label("打开", systemImage: "arrow.up.forward.app")
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
                     }
-                    .padding(14)
+
+                    if let exif {
+                        ShoulderInfoCard(exif: exif)
+                    } else {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    StatusSection(record: record)
+
+                    Divider()
+
+                    GeometryReader { geometry in
+                        // 评分面板按剩余高度缩放字号，保证一屏看全、不出现滚动。
+                        let scale = min(1.22, max(0.80, geometry.size.height / 400))
+                        ScoreCard(record: record, scale: scale)
+                            .frame(width: geometry.size.width, alignment: .topLeading)
+                    }
+                    .frame(maxHeight: .infinity)
+
+                    HStack(spacing: 6) {
+                        Button {
+                            model.open(record)
+                        } label: {
+                            Label("打开", systemImage: "arrow.up.forward.app")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
+                .padding(14)
             } else {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(.regularMaterial)

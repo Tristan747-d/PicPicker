@@ -142,8 +142,24 @@ struct SimilarityIndex {
             .filter { $0.count > 1 }
             .map { indices in indices.map { records[$0] } }
 
+        var burstByGroup: [String: BurstAnalysis] = [:]
         for members in rawGroups {
             rescoreGroup(members)
+            let key = members.map(\.sortKey).sorted(by: naturalCompare).first ?? ""
+            let hasTimeGap = members.compactMap(\.captureDate).sorted().first.map { first in
+                members.compactMap(\.captureDate).contains { $0.timeIntervalSince(first) <= 20 }
+            } ?? false
+            let sameSequence = members.compactMap(\.sequenceKey).first.map { key in
+                members.allSatisfy { $0.sequenceKey == key }
+            } ?? false
+            guard hasTimeGap || sameSequence else { continue }
+            if let analysis = BurstAnalyzer.analyze(
+                records: members,
+                distance: { lhs, rhs in self.distance(between: lhs, and: rhs) }
+            ) {
+                burstByGroup[key] = analysis
+                rescoreGroup(members)
+            }
         }
 
         rawGroups.sort { lhs, rhs in
@@ -172,7 +188,10 @@ struct SimilarityIndex {
                     member.distanceToBest = distance(memberIndex, winnerIndex)
                 }
             }
-            return PhotoGroup(id: offset + 1, records: members, winner: winner)
+            var group = PhotoGroup(id: offset + 1, records: members, winner: winner)
+            let key = members.map(\.sortKey).sorted(by: naturalCompare).first ?? ""
+            group.burstAnalysis = burstByGroup[key]
+            return group
         }
     }
 
@@ -759,23 +778,23 @@ struct SimilarityIndex {
             let relativeSharpness = maxSharpness > 0
                 ? clamp(sqrt(record.sharpnessRaw / maxSharpness))
                 : 0.5
-            let aesthetics = record.aesthetics ?? 0.5
-            var score: Double
-
-            if record.faceCount > 0, let faceQuality = record.faceQuality {
-                score = aesthetics * 0.45
-                    + relativeSharpness * 0.27
-                    + record.exposure * 0.18
-                    + faceQuality * 0.10
-            } else {
-                score = aesthetics * 0.50
-                    + relativeSharpness * 0.30
-                    + record.exposure * 0.20
-            }
+            var breakdown = Scoring.evaluate(
+                record,
+                scene: record.scene,
+                relativeSharpness: relativeSharpness,
+                personal: PreferenceModel.shared.score(for: record)
+            )
             if record.isUtility {
-                score -= 0.15
+                breakdown.final = max(0, breakdown.final - 15)
+                breakdown.objective = max(0, breakdown.objective - 15)
             }
-            record.score = clamp(score)
+            record.breakdown = breakdown
+            record.objectiveScore = breakdown.objective
+            record.sceneFitScore = breakdown.sceneFit
+            record.personalScore = breakdown.personal
+            record.score = clamp(breakdown.final / 100)
+            record.selectionScore = record.score
+            record.scoreExplanation = Scoring.explanation(for: record, scene: record.scene)
         }
     }
 }
@@ -814,7 +833,9 @@ enum GroupEditor {
                     ? 0
                     : distance(member, entry.winner)
             }
-            return PhotoGroup(id: id, records: entry.members, winner: entry.winner)
+            var group = PhotoGroup(id: id, records: entry.members, winner: entry.winner)
+            group.recommendedWinner = entry.winner
+            return group
         }
     }
 

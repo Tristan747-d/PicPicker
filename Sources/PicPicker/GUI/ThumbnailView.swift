@@ -305,17 +305,22 @@ final class ThumbnailStore: ObservableObject {
         // 优先用相机写入的内嵌预览：45 MP NEF 从整幅 RAW 重解一张要 10–22 秒，
         // 内嵌预览只要 0.2–0.5 秒；只有文件没有预览时才回退到完整解码。
         let thumbnailOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixel,
             kCGImageSourceShouldCacheImmediately: true
         ]
         var cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary)
-        if cgImage == nil {
+        // JPG 的 `IfAbsent` 会返回 EXIF 里 160×120 的缩略图，且不报错；
+        // 只看 nil 会把它当成功，之后永远升不到高清。默认强制从原图生成，
+        // 只有 RAW 整幅解码失败时才退回内嵌预览。
+        let decodedMax = cgImage.map { max($0.width, $0.height) } ?? 0
+        if cgImage == nil || decodedMax < Int(Double(maxPixel) * 0.75) {
             var fallback = thumbnailOptions
-            fallback[kCGImageSourceCreateThumbnailFromImageIfAbsent] = nil
-            fallback[kCGImageSourceCreateThumbnailFromImageAlways] = true
+            fallback[kCGImageSourceCreateThumbnailFromImageAlways] = nil
+            fallback[kCGImageSourceCreateThumbnailFromImageIfAbsent] = true
             cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, fallback as CFDictionary)
+                ?? cgImage
         }
         guard let cgImage else { return nil }
         return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))

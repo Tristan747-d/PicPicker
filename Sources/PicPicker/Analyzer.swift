@@ -24,6 +24,7 @@ private struct VisionMetrics {
     let faceQuality: Double?
     let faceCount: Int
     let salientRect: CGRect?
+    let primaryFaceRect: CGRect?
     let eyesClosed: Bool
     let eyeRatio: Double?
     let headCutoff: Bool
@@ -31,6 +32,7 @@ private struct VisionMetrics {
     let horizonAngle: Double?
     let smudgeConfidence: Double?
     let documentTextArea: Double?
+    let scene: SceneKind
 }
 
 /// 新版 Vision 文档识别（`RecognizeDocumentsRequest`）的摘要。
@@ -52,6 +54,12 @@ private struct DecodedImage {
     let captureDate: Date?
     let camera: String?
     let lens: String?
+    let shutterSeconds: Double?
+    let aperture: Double?
+    let focalLength: Double?
+    let exposureBiasEV: Double?
+    let pixelWidth: Int
+    let pixelHeight: Int
 }
 
 enum ImageAnalyzer {
@@ -104,6 +112,8 @@ enum ImageAnalyzer {
     static func analyzeAll(
         urls: [URL],
         cached: [ImageRecord],
+        root: URL? = nil,
+        progressCache: (@Sendable ([ImageRecord]) -> Void)? = nil,
         concurrency: Int = defaultConcurrency,
         onProgress: @escaping @Sendable (_ completed: Int, _ name: String) -> Void
     ) async -> [ImageRecord] {
@@ -111,14 +121,21 @@ enum ImageAnalyzer {
         let cachedByPath = Dictionary(uniqueKeysWithValues: cached.map {
             ($0.url.standardizedFileURL.path, $0)
         })
+        let root = root ?? urls.first?.deletingLastPathComponent() ?? URL(fileURLWithPath: "/")
+        let cachedByKey = Dictionary(cached.map { ($0.sortKey, $0) }, uniquingKeysWith: { first, _ in first })
         let reusedCount = urls.reduce(0) { partial, url in
-            partial + (AnalysisCache.reusableRecord(cachedByPath[url.standardizedFileURL.path], for: url) ? 1 : 0)
+            partial + (AnalysisCache.reusableRecord(
+                cachedByPath[url.standardizedFileURL.path] ?? cachedByKey[relativePath(of: url, in: root)],
+                for: url
+            ) ? 1 : 0)
         }
         if reusedCount == urls.count {
             onProgress(urls.count, urls.last?.lastPathComponent ?? "")
             return urls.compactMap { url in
-                AnalysisCache.reusableRecord(cachedByPath[url.standardizedFileURL.path], for: url)
-                    ? cachedByPath[url.standardizedFileURL.path]
+                let candidate = cachedByPath[url.standardizedFileURL.path]
+                    ?? cachedByKey[relativePath(of: url, in: root)]
+                return AnalysisCache.reusableRecord(candidate, for: url)
+                    ? candidate
                     : nil
             }
         }
@@ -127,7 +144,9 @@ enum ImageAnalyzer {
         var pending: [(index: Int, url: URL)] = []
         var reused = 0
         for (index, url) in urls.enumerated() {
-            if let record = AnalysisCache.reusable(cachedByPath[url.standardizedFileURL.path], for: url) {
+            let candidate = cachedByPath[url.standardizedFileURL.path]
+                ?? cachedByKey[relativePath(of: url, in: root)]
+            if let record = AnalysisCache.reusable(candidate, for: url) {
                 results[index] = record
                 reused += 1
             } else {
@@ -176,6 +195,9 @@ enum ImageAnalyzer {
                     results[index] = record
                     completed += 1
                     onProgress(completed, record.originalName)
+                    if completed % 24 == 0 {
+                        progressCache?(results.compactMap { $0 })
+                    }
                     running -= 1
                     if ImageRecord.rawExtensions.contains(record.url.pathExtension.lowercased()) {
                         runningRaw -= 1
@@ -184,7 +206,9 @@ enum ImageAnalyzer {
                 }
             }
         }
-        return results.compactMap { $0 }
+        let final = results.compactMap { $0 }
+        progressCache?(final)
+        return final
     }
 
     static func analyze(url: URL) async -> ImageRecord {
@@ -198,16 +222,26 @@ enum ImageAnalyzer {
             record.captureDate = decoded.captureDate
             record.camera = decoded.camera
             record.lens = decoded.lens
+            record.shutterSeconds = decoded.shutterSeconds
+            record.aperture = decoded.aperture
+            record.focalLength = decoded.focalLength
+            record.exposureBiasEV = decoded.exposureBiasEV
+            record.pixelWidth = decoded.pixelWidth
+            record.pixelHeight = decoded.pixelHeight
+            record.aspectRatio = Double(decoded.pixelWidth) / Double(max(1, decoded.pixelHeight))
             guard let gray = GrayImage(cgImage: image) else {
                 throw AnalyzerError.cannotRender(url.lastPathComponent)
             }
 
             let metrics = await visionMetrics(for: image)
+            let labels = await ImageAnalyzer.sceneLabels(for: image)
             record.featurePrint = metrics.featurePrint
             record.aesthetics = metrics.aesthetics
             record.isUtility = metrics.isUtility
             record.faceQuality = metrics.faceQuality
             record.faceCount = metrics.faceCount
+            record.primaryFaceRect = metrics.primaryFaceRect.map { NormalizedRect($0) }
+            record.salientRect = metrics.salientRect.map { NormalizedRect($0) }
             record.eyesClosed = metrics.eyesClosed
             record.eyesClosedScore = metrics.eyeRatio
             record.headCutoff = metrics.headCutoff
@@ -215,6 +249,7 @@ enum ImageAnalyzer {
             record.horizonAngle = metrics.horizonAngle
             record.smudgeConfidence = metrics.smudgeConfidence
             record.documentTextArea = metrics.documentTextArea
+            record.scene = metrics.scene
 
             if metrics.eyesClosed {
                 record.yellowReasons.append("闭眼")
@@ -224,11 +259,16 @@ enum ImageAnalyzer {
             }
             if metrics.isDocument, metrics.faceCount == 0 {
                 record.redReasons.append("文档/截图")
+                record.isDocument = true
             } else if let textArea = metrics.documentTextArea,
                       textArea >= Preprocess.documentTextArea,
                       metrics.faceCount == 0 {
                 // 几乎没有轮廓、但整页都是文字：PDF 导出图、软件截图这类。
                 record.redReasons.append("文档/截图（文字 \(Int((textArea * 100).rounded()))%）")
+                record.isDocument = true
+            } else {
+                // 有人脸的画面即使触发文档分割，也只是背景里的屏幕/横幅。
+                record.isDocument = false
             }
             if let smudge = metrics.smudgeConfidence,
                smudge >= Preprocess.smudgeConfidence {
@@ -262,6 +302,8 @@ enum ImageAnalyzer {
             record.blackClippedFraction = tone.blackFraction
             record.isDeadWhite = tone.isDeadWhite
             record.isDeadBlack = tone.isDeadBlack
+            record.highlightRecoverable = tone.highlightRecoverable
+            record.shadowRecoverable = tone.shadowRecoverable
             if tone.isDeadWhite {
                 record.redReasons.append(
                     "死白 \(Int((tone.whiteFraction * 100).rounded()))%"
@@ -279,10 +321,30 @@ enum ImageAnalyzer {
             let sharpness = gray.sharpness(in: salientRect)
             record.sharpnessRaw = sharpness
             record.sharpness = normalizeSharpness(sharpness)
+            record.actionScore = ActionMeter.score(sharpness: record.sharpness, record: record)
+            let color = GrayImage.colorMetrics(from: image)
+            record.saturation = color.saturation
+            record.colorfulness = color.colorfulness
+            record.colorCast = color.cast
+            record.redClippedFraction = color.redClipped
+            record.greenClippedFraction = color.greenClipped
+            record.blueClippedFraction = color.blueClipped
+            record.noiseEstimate = gray.noiseEstimate()
             record.dHash = gray.dHash()
             record.signature = gray.thumbnailSignature()
             record.colorSignature = ColorSignature(cgImage: image)
-            record.score = finalScore(for: record)
+            record.composition = CompositionAnalyzer.advice(for: record)
+            record.scene = SceneClassifier.apply(
+                labels: labels,
+                to: SceneClassifier.refine(metrics.scene, for: record),
+                record: record
+            )
+            record.breakdown = Scoring.evaluate(record, scene: record.scene)
+            record.objectiveScore = record.breakdown?.objective ?? 0
+            record.sceneFitScore = record.breakdown?.sceneFit ?? 0
+            record.score = (record.breakdown?.final ?? 0) / 100
+            record.selectionScore = record.score
+            record.scoreExplanation = Scoring.explanation(for: record, scene: record.scene)
         } catch {
             record.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
@@ -310,12 +372,21 @@ enum ImageAnalyzer {
         // 属性字典只读一次：每次 CopyProperties 都要重新解析 RAW 容器，实测 1.7 ms，
         // 以前相机/镜头/ISO/时间各读一遍，一张照片白花 5 ms。
         let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let exif = properties?[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        let width = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? image.width
+        let height = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? image.height
         return DecodedImage(
             image: image,
             iso: readISO(from: properties),
             captureDate: readCaptureDate(from: properties),
             camera: readCamera(from: properties),
-            lens: readLens(from: properties)
+            lens: readLens(from: properties),
+            shutterSeconds: (exif?[kCGImagePropertyExifExposureTime] as? NSNumber)?.doubleValue,
+            aperture: (exif?[kCGImagePropertyExifFNumber] as? NSNumber)?.doubleValue,
+            focalLength: (exif?[kCGImagePropertyExifFocalLength] as? NSNumber)?.doubleValue,
+            exposureBiasEV: (exif?[kCGImagePropertyExifExposureBiasValue] as? NSNumber)?.doubleValue,
+            pixelWidth: width,
+            pixelHeight: height
         )
     }
 
@@ -386,6 +457,19 @@ enum ImageAnalyzer {
         }
         try? await Task.sleep(nanoseconds: 200_000_000)
         return await visionMetricsOnce(for: image) ?? failedVisionMetrics(for: image)
+    }
+
+    /// 系统图像分类标签；失败时返回空数组，不改变已有场景判断。
+    static func sceneLabels(for image: CGImage) async -> [String] {
+        let request = ClassifyImageRequest()
+        guard let observations = try? await ImageRequestHandler(image).perform(request) else {
+            return []
+        }
+        return observations
+            .filter { $0.confidence >= 0.35 }
+            .sorted { $0.confidence > $1.confidence }
+            .prefix(8)
+            .map(\.identifier)
     }
 
     private static func visionMetricsOnce(for image: CGImage) async -> VisionMetrics? {
@@ -464,13 +548,15 @@ enum ImageAnalyzer {
             faceQuality: nil,
             faceCount: 1,
             salientRect: nil,
+            primaryFaceRect: nil,
             eyesClosed: false,
             eyeRatio: nil,
             headCutoff: false,
             isDocument: false,
             horizonAngle: nil,
             smudgeConfidence: nil,
-            documentTextArea: nil
+            documentTextArea: nil,
+            scene: .unknown
         )
     }
 
@@ -508,6 +594,11 @@ enum ImageAnalyzer {
             return left < right
         }?.boundingBox.cgRect
 
+        let primaryFaceRect = faces.max {
+            $0.boundingBox.cgRect.width * $0.boundingBox.cgRect.height
+                < $1.boundingBox.cgRect.width * $1.boundingBox.cgRect.height
+        }?.boundingBox.cgRect
+
         let aestheticsScore = aesthetics.map { clamp((Double($0.overallScore) + 1) / 2) }
 
         let eyeAnalysis = analyzeEyes(landmarks.isEmpty ? faces : landmarks, imageSize: imageSize)
@@ -523,13 +614,20 @@ enum ImageAnalyzer {
             faceQuality: faceQuality,
             faceCount: faces.count,
             salientRect: salientRect,
+            primaryFaceRect: primaryFaceRect,
             eyesClosed: eyeAnalysis.eyesClosed,
             eyeRatio: eyeAnalysis.ratio,
             headCutoff: eyeAnalysis.headCutoff,
             isDocument: detectedDocument,
             horizonAngle: horizonAngle.map { ($0 * 10).rounded() / 10 },
             smudgeConfidence: extra.smudge,
-            documentTextArea: extra.document.map { ($0.textArea * 10_000).rounded() / 10_000 }
+            documentTextArea: extra.document.map { ($0.textArea * 10_000).rounded() / 10_000 },
+            scene: SceneClassifier.classify(
+                faceCount: faces.count,
+                faceQuality: faceQuality,
+                isDocument: detectedDocument,
+                horizonAngle: horizonAngle
+            )
         )
     }
 
@@ -689,26 +787,6 @@ enum ImageAnalyzer {
         clamp(log1p(max(0, raw)) / log1p(1400))
     }
 
-    private static func finalScore(for record: ImageRecord) -> Double {
-        let aesthetics = record.aesthetics ?? 0.5
-        var score: Double
-
-        if record.faceCount > 0, let faceQuality = record.faceQuality {
-            score = aesthetics * 0.45
-                + record.sharpness * 0.27
-                + record.exposure * 0.18
-                + faceQuality * 0.10
-        } else {
-            score = aesthetics * 0.50
-                + record.sharpness * 0.30
-                + record.exposure * 0.20
-        }
-
-        if record.isUtility {
-            score -= 0.15
-        }
-        return clamp(score)
-    }
 }
 
 /// 照片文件大小与修改时间都没变，就认为上次分析结果仍有效。
@@ -837,6 +915,153 @@ struct GrayImage {
             yStart: y0,
             xEnd: x1,
             yEnd: y1
+        )
+    }
+
+    struct ColorMetrics {
+        let saturation: Double
+        let colorfulness: Double
+        let cast: Double
+        let redClipped: Double
+        let greenClipped: Double
+        let blueClipped: Double
+    }
+
+    /// 色彩统计基于 256 px 缩略图，不参与查重；只用于评分可解释性和白平衡/裁切提示。
+    static func colorMetrics(from image: CGImage) -> ColorMetrics {
+        let targetWidth = min(256, image.width)
+        let targetHeight = max(1, Int(Double(image.height) * Double(targetWidth) / Double(max(1, image.width))))
+        guard let sample = rgbPixels(image, width: targetWidth, height: targetHeight) else {
+            return ColorMetrics(saturation: 0, colorfulness: 0, cast: 0,
+                                redClipped: 0, greenClipped: 0, blueClipped: 0)
+        }
+
+        let count = Double(sample.width * sample.height)
+        var saturationSum = 0.0
+        var sumR = 0.0
+        var sumG = 0.0
+        var sumB = 0.0
+        var sumRG = 0.0
+        var sumYB = 0.0
+        var redClipped = 0
+        var greenClipped = 0
+        var blueClipped = 0
+        let stride = 4
+        var index = 0
+        while index + 2 < sample.pixels.count {
+            let r = Double(sample.pixels[index]) / 255
+            let g = Double(sample.pixels[index + 1]) / 255
+            let b = Double(sample.pixels[index + 2]) / 255
+            let maxChannel = max(r, max(g, b))
+            let minChannel = min(r, min(g, b))
+            if maxChannel > 0.0001 {
+                saturationSum += (maxChannel - minChannel) / maxChannel
+            }
+            sumR += r; sumG += g; sumB += b
+            sumRG += r - g
+            sumYB += 0.5 * (r + g) - b
+            if r >= 0.996 { redClipped += 1 }
+            if g >= 0.996 { greenClipped += 1 }
+            if b >= 0.996 { blueClipped += 1 }
+            index += stride
+        }
+
+        let meanR = sumR / count
+        let meanG = sumG / count
+        let meanB = sumB / count
+        let mean = max(0.0001, (meanR + meanG + meanB) / 3)
+        let cast = (abs(meanR - mean) + abs(meanG - mean) + abs(meanB - mean)) / (3 * mean)
+        let varianceRG = max(0, sample.varianceRG)
+        let varianceYB = max(0, sample.varianceYB)
+        let colorfulness = sqrt(varianceRG + varianceYB)
+
+        return ColorMetrics(
+            saturation: saturationSum / count,
+            colorfulness: colorfulness,
+            cast: clamp(cast),
+            redClipped: Double(redClipped) / count,
+            greenClipped: Double(greenClipped) / count,
+            blueClipped: Double(blueClipped) / count
+        )
+    }
+
+    /// 高频残差的中位数：平坦天空/墙面上的颗粒会把噪声估计抬高，
+    /// 用中位数而不是均值可以避开少量强边缘。
+    func noiseEstimate() -> Double {
+        guard width > 8, height > 8 else { return 0 }
+        var residuals: [Double] = []
+        residuals.reserveCapacity(4096)
+        let stepX = max(1, width / 64)
+        let stepY = max(1, height / 64)
+        var y = 1
+        while y < height - 1 {
+            var x = 1
+            while x < width - 1 {
+                let center = Double(pixels[y * width + x])
+                let neighbors = Double(pixels[y * width + x - 1])
+                    + Double(pixels[y * width + x + 1])
+                    + Double(pixels[(y - 1) * width + x])
+                    + Double(pixels[(y + 1) * width + x])
+                residuals.append(abs(center * 4 - neighbors) / 4)
+                x += stepX
+            }
+            y += stepY
+        }
+        guard !residuals.isEmpty else { return 0 }
+        let sorted = residuals.sorted()
+        return clamp(sorted[sorted.count / 2] / 18)
+    }
+
+    private struct RGBSample {
+        let pixels: [UInt8]
+        let width: Int
+        let height: Int
+        let varianceRG: Double
+        let varianceYB: Double
+    }
+
+    private static func rgbPixels(_ image: CGImage, width: Int, height: Int) -> RGBSample? {
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let ok = pixels.withUnsafeMutableBytes { raw -> Bool in
+            guard let context = CGContext(
+                data: raw.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            context.interpolationQuality = .medium
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard ok else { return nil }
+
+        let count = Double(width * height)
+        var sumRG = 0.0
+        var sumRG2 = 0.0
+        var sumYB = 0.0
+        var sumYB2 = 0.0
+        var index = 0
+        while index + 2 < pixels.count {
+            let r = Double(pixels[index]) / 255
+            let g = Double(pixels[index + 1]) / 255
+            let b = Double(pixels[index + 2]) / 255
+            let rg = r - g
+            let yb = 0.5 * (r + g) - b
+            sumRG += rg; sumRG2 += rg * rg
+            sumYB += yb; sumYB2 += yb * yb
+            index += 4
+        }
+        let meanRG = sumRG / count
+        let meanYB = sumYB / count
+        return RGBSample(
+            pixels: pixels,
+            width: width,
+            height: height,
+            varianceRG: sumRG2 / count - meanRG * meanRG,
+            varianceYB: sumYB2 / count - meanYB * meanYB
         )
     }
 

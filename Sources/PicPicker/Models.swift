@@ -6,7 +6,7 @@ import Vision
 /// 命令行直接运行时没有 bundle 版本，退回源码里的默认值。
 enum AppVersion {
     /// 与 `build_app.sh` 的 `VERSION` 保持一致；只影响未打包运行时的显示。
-    private static let fallback = "7.5"
+    private static let fallback = "8.0"
 
     static let displayName: String = {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
@@ -42,6 +42,12 @@ struct Options {
     var showHelp: Bool = false
     /// 强制使用 SwiftUI 图形界面（Finder 双击时会自动进入）。
     var gui = false
+    /// 清空当前文件夹的分析缓存与项目记录。
+    var clearCache = false
+    /// 只导出 XMP sidecar，不修改照片。
+    var exportXMP = false
+    /// 只输出统计 JSON，不进入审阅。
+    var statistics = false
 
     static let usage = """
     用法: picpicker [选项]
@@ -69,6 +75,9 @@ struct Options {
       --video-note <文件> --video 时把封面帧时间点写进文件（供 ffmpeg -ss 使用）
       --gui               打开图形界面（Finder 双击 .app 时自动使用）
       --no-people         轻量模式：跳过人像分组、文档文字识别与镜片污渍检测
+      --clear-cache       清空当前文件夹的分析缓存与项目记录
+      --export-xmp        分析后为照片写入 XMP sidecar（星级/颜色标签），不改原图
+      --stats             输出统计 JSON（需与 --folder 一起使用）
       -h, --help          显示帮助
     """
 
@@ -163,6 +172,12 @@ struct Options {
                 options.noPeople = true
             case "--gui":
                 options.gui = true
+            case "--clear-cache":
+                options.clearCache = true
+            case "--export-xmp":
+                options.exportXMP = true
+            case "--stats":
+                options.statistics = true
             case "-h", "--help":
                 options.showHelp = true
             default:
@@ -205,6 +220,13 @@ final class ImageRecord: @unchecked Sendable {
     var isRaw = false
     var camera: String?
     var lens: String?
+    var shutterSeconds: Double?
+    var aperture: Double?
+    var focalLength: Double?
+    var exposureBiasEV: Double?
+    var pixelWidth = 0
+    var pixelHeight = 0
+    var aspectRatio: Double = 4.0 / 3.0
     /// 与 RAW 同名的 JPG：不单独分析，跟随 RAW 一起改名。
     var companionOf: ImageRecord?
     /// 彩色通道签名，用于补充灰度结构比对。
@@ -225,6 +247,7 @@ final class ImageRecord: @unchecked Sendable {
     var redReasons: [String] = []
     var yellowReasons: [String] = []
     var score = 0.0
+    /// 最终排序分（0…1）；由 `breakdown.final` 归一化而来。
     var groupID: Int?
     /// 人像分组编号（同一类主体为同一个号）；只用于审阅展示，不参与重命名。
     var personID: Int?
@@ -237,6 +260,36 @@ final class ImageRecord: @unchecked Sendable {
     /// 局部死黑/死白：过曝或欠曝后仍无结构的大片区域。
     var isDeadBlack = false
     var isDeadWhite = false
+    /// RAW 高光/阴影在 -3 EV / +3 EV 下仍有结构，说明还有可恢复空间。
+    var highlightRecoverable = false
+    var shadowRecoverable = false
+    /// 色彩统计：饱和度、色彩丰富度、通道裁切与灰世界白平衡偏差。
+    var saturation = 0.0
+    var colorfulness = 0.0
+    var colorCast = 0.0
+    var redClippedFraction = 0.0
+    var greenClippedFraction = 0.0
+    var blueClippedFraction = 0.0
+    /// 低梯度区域的高频残差估计；高 ISO 或暗部提亮后更容易升高。
+    var noiseEstimate = 0.0
+    /// 主体/人脸归一化矩形（原点左下角，Vision 约定）。
+    var salientRect: NormalizedRect?
+    var primaryFaceRect: NormalizedRect?
+    /// 场景与构图分析。
+    var scene: SceneKind = .unknown
+    var composition: CompositionAdvice?
+    /// 连拍中的动作阶段与瞬间分。
+    var burstPhase: BurstPhase?
+    var momentScore: Double?
+    /// 动作强度（0…1）：主体区域梯度与运动模糊的折中，由连拍时序进一步校准。
+    var actionScore = 0.5
+    /// 三层评分：客观质量、场景适配、个人偏好；`score` 是最终排序分。
+    var breakdown: QualityBreakdown?
+    var objectiveScore = 0.0
+    var sceneFitScore = 0.0
+    var personalScore: Double?
+    var selectionScore = 0.0
+    var scoreExplanation: ScoreExplanation?
     /// 审阅阶段手动排除：不参与重命名，也不写入任何标签。
     var isUserExcluded = false
     /// 用户明确保留照片时，略过红/黄标与虚焦自动处理。
@@ -315,10 +368,14 @@ struct PhotoGroup: @unchecked Sendable {
     var id: Int
     var records: [ImageRecord]
     var winner: ImageRecord
+    /// 组内相对最佳；人工改选后 `winner` 变了，这里仍保留原始推荐。
+    var recommendedWinner: ImageRecord?
     /// 分组时冻结的所有成员，用于判断组是否已处理；与审阅中隐藏的成员无关。
     var originalRecords: [ImageRecord] = []
     /// 无重复照片的审阅批次，不属于像素重复组。
     var isReviewBatch: Bool = false
+    /// 连拍时序分析结果；只在真正像连拍的组上计算。
+    var burstAnalysis: BurstAnalysis?
     /// 分组完成时的成员顺序；审阅阶段的排除/恢复不改动版面。
     var layoutOrder: [ObjectIdentifier] = []
 
@@ -326,6 +383,7 @@ struct PhotoGroup: @unchecked Sendable {
         self.id = id
         self.records = records
         self.winner = winner
+        self.recommendedWinner = winner
         self.originalRecords = records
         self.layoutOrder = records.map(ObjectIdentifier.init)
     }
@@ -361,7 +419,7 @@ struct PhotoGroup: @unchecked Sendable {
 
 /// 用于像素级复核的小图签名。特征指纹只能判断“同一个场景”，
 /// 这里的亮度/梯度相关性才能区分“同一个瞬间”。
-struct ThumbnailSignature: Sendable {
+struct ThumbnailSignature: Codable, Sendable {
     static let side = 96
     static let coarseSide = 24
 
@@ -372,7 +430,7 @@ struct ThumbnailSignature: Sendable {
 }
 
 /// 小尺寸的彩色通道签名；只在最终像素复核阶段参与比较。
-struct ColorSignature: Sendable {
+struct ColorSignature: Codable, Sendable {
     static let side = 48
     let red: [UInt8]
     let green: [UInt8]

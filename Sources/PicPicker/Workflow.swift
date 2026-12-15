@@ -1,0 +1,258 @@
+import Foundation
+
+/// 只写 sidecar，不碰原始 RAW/JPG。文件名沿用原文件名 + `.xmp`。
+enum XMPExporter {
+    struct Report {
+        var written = 0
+        var skipped = 0
+        var failures: [String] = []
+    }
+
+    static func export(
+        folder: URL,
+        groups: [PhotoGroup],
+        records: [ImageRecord]
+    ) throws -> Report {
+        var report = Report()
+        let bestIDs = Set(groups.filter { $0.id != 0 && !$0.isReviewBatch }
+            .map { ObjectIdentifier($0.recommendedWinner ?? $0.winner) })
+
+        for record in records where !record.isCompanion && record.isAnalyzed {
+            let isBest = bestIDs.contains(ObjectIdentifier(record))
+            let rating = record.rating > 0
+                ? record.rating
+                : (isBest ? 5 : (record.isUserExcluded ? 1 : 3))
+            let label = isBest ? "Green" : (record.isUserExcluded ? "Red" : "Yellow")
+            let xmp = document(for: record, rating: rating, label: label)
+            let target = record.url.deletingPathExtension().appendingPathExtension("xmp")
+            // RAW 与 JPG 同名时，JPG 的 sidecar 会覆盖 RAW 的；只给每组最佳/RAW 写。
+            if record.isJPG, records.contains(where: {
+                $0 !== record
+                    && $0.url.deletingPathExtension().standardizedFileURL
+                        == record.url.deletingPathExtension().standardizedFileURL
+                    && $0.isRaw
+            }) {
+                report.skipped += 1
+                continue
+            }
+            do {
+                try xmp.write(to: target, atomically: true, encoding: .utf8)
+                report.written += 1
+            } catch {
+                report.failures.append("\(record.originalName): \(error.localizedDescription)")
+            }
+        }
+        return report
+    }
+
+    private static func document(for record: ImageRecord, rating: Int, label: String) -> String {
+        let date = record.captureDate.map { iso.string(from: $0) } ?? ""
+        return """
+        <?xpacket begin="\u{FEFF}" id="W5M0MpCehiHzreSzNTczkc9d"?>
+        <x:xmpmeta xmlns:x="adobe:ns:meta/">
+         <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about=""
+            xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+            xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"
+            xmlns:picpicker="https://github.com/tristan747/PicPicker/ns/1.0/">
+           <xmp:Rating>\(rating)</xmp:Rating>
+           <xmp:Label>\(label)</xmp:Label>
+           <xmp:CreateDate>\(date)</xmp:CreateDate>
+           <photoshop:Instructions>PicPicker 选片</photoshop:Instructions>
+           <picpicker:Score>\(String(format: "%.3f", record.score))</picpicker:Score>
+           <picpicker:Objective>\(String(format: "%.1f", record.objectiveScore))</picpicker:Objective>
+           <picpicker:Scene>\(record.scene.displayName)</picpicker:Scene>
+           <picpicker:Personal>\(record.personalScore.map { String(format: "%.1f", $0) } ?? "untrained")</picpicker:Personal>
+          </rdf:Description>
+         </rdf:RDF>
+        </x:xmpmeta>
+        <?xpacket end="w"?>
+        """
+    }
+
+    private static let iso: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+}
+
+enum SelectionExporter {
+    static func writeCSV(url: URL, groups: [PhotoGroup], records: [ImageRecord]) throws {
+        let best = Dictionary(uniqueKeysWithValues: groups
+            .filter { $0.id != 0 && !$0.isReviewBatch }
+            .map { (ObjectIdentifier($0.winner), $0.id) })
+        var lines = ["路径,组号,是否最佳,评分,客观分,个人分,场景,星级,排除,相机,镜头,ISO,快门"]
+        for record in records where !record.isCompanion {
+            let groupID = best[ObjectIdentifier(record)] ?? 0
+            let fields = [
+                record.sortKey,
+                "\(groupID)",
+                groupID > 0 ? "yes" : "",
+                String(format: "%.3f", record.score),
+                String(format: "%.1f", record.objectiveScore),
+                record.personalScore.map { String(format: "%.1f", $0) } ?? "",
+                record.scene.displayName,
+                "\(record.rating)",
+                record.isUserExcluded ? "yes" : "",
+                record.camera ?? "",
+                record.lens ?? "",
+                record.iso.map(String.init) ?? "",
+                record.shutterSeconds.map { String(format: "%.5f", $0) } ?? ""
+            ]
+            lines.append(fields.map(csvEscape).joined(separator: ","))
+        }
+        try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    private static func csvEscape(_ value: String) -> String {
+        guard value.contains(",") || value.contains("\"") || value.contains("\n") else { return value }
+        return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+    }
+}
+
+struct StatisticsSnapshot: Sendable {
+    struct Bucket: Identifiable {
+        var id: String { name }
+        let name: String
+        let total: Int
+        let kept: Int
+        var rate: Double { total > 0 ? Double(kept) / Double(total) : 0 }
+    }
+
+    let total: Int
+    let kept: Int
+    let duplicates: Int
+    let reviewed: Int
+    let rawCount: Int
+    let cameras: [Bucket]
+    let lenses: [Bucket]
+    let scenes: [Bucket]
+    let focalLengths: [Bucket]
+    let shutter: [Bucket]
+    let iso: [Bucket]
+    let preferenceComparisons: Int
+    let agreement: Double?
+}
+
+struct StatisticsExport: Encodable {
+    struct Bucket: Encodable {
+        let name: String
+        let total: Int
+        let kept: Int
+        let rate: Double
+    }
+
+    let total: Int
+    let kept: Int
+    let duplicates: Int
+    let reviewed: Int
+    let rawCount: Int
+    let cameras: [Bucket]
+    let lenses: [Bucket]
+    let scenes: [Bucket]
+    let focalLengths: [Bucket]
+    let shutter: [Bucket]
+    let iso: [Bucket]
+    let preferenceComparisons: Int
+    let agreement: Double?
+
+    init(_ snapshot: StatisticsSnapshot) {
+        total = snapshot.total
+        kept = snapshot.kept
+        duplicates = snapshot.duplicates
+        reviewed = snapshot.reviewed
+        rawCount = snapshot.rawCount
+        cameras = snapshot.cameras.map(Bucket.init)
+        lenses = snapshot.lenses.map(Bucket.init)
+        scenes = snapshot.scenes.map(Bucket.init)
+        focalLengths = snapshot.focalLengths.map(Bucket.init)
+        shutter = snapshot.shutter.map(Bucket.init)
+        iso = snapshot.iso.map(Bucket.init)
+        preferenceComparisons = snapshot.preferenceComparisons
+        agreement = snapshot.agreement
+    }
+}
+
+extension StatisticsExport.Bucket {
+    init(_ bucket: StatisticsSnapshot.Bucket) {
+        name = bucket.name
+        total = bucket.total
+        kept = bucket.kept
+        rate = (bucket.rate * 1000).rounded() / 1000
+    }
+}
+
+enum StatisticsBuilder {
+    static func build(records: [ImageRecord], groups: [PhotoGroup]) -> StatisticsSnapshot {
+        let usable = records.filter { !$0.isCompanion && $0.isAnalyzed }
+        let bestIDs = Set(groups.filter { $0.id != 0 && !$0.isReviewBatch }
+            .map { ObjectIdentifier($0.recommendedWinner ?? $0.winner) })
+        let kept = usable.filter {
+            bestIDs.contains(ObjectIdentifier($0)) || $0.isUserWinner || $0.isUserKept
+        }
+        let keptIDs = Set(kept.map(ObjectIdentifier.init))
+
+        func bucket(_ name: String, _ members: [ImageRecord]) -> StatisticsSnapshot.Bucket {
+            let keptCount = members.filter { keptIDs.contains(ObjectIdentifier($0)) }.count
+            return StatisticsSnapshot.Bucket(name: name, total: members.count, kept: keptCount)
+        }
+
+        func buckets(_ key: (ImageRecord) -> String?, minimum: Int = 1) -> [StatisticsSnapshot.Bucket] {
+            Dictionary(grouping: usable) { key($0) ?? "未知" }
+                .filter { $0.value.count >= minimum }
+                .map { bucket($0.key, $0.value) }
+                .sorted { $0.total > $1.total }
+        }
+
+        let cameras = buckets { $0.camera }
+        let lenses = buckets { $0.lens }
+        let scenes = SceneKind.allCases.map { scene in
+            bucket(scene.displayName, usable.filter { $0.scene == scene })
+        }.filter { $0.total > 0 }
+        let focal = buckets({ record in
+            guard let value = record.focalLength else { return nil }
+            let rounded = Int((value / 10).rounded()) * 10
+            return "\(rounded) mm"
+        })
+        let shutter = buckets({ record in
+            guard let value = record.shutterSeconds, value > 0 else { return nil }
+            if value >= 1 { return "≥1 s" }
+            let denominator = Int((1 / value).rounded())
+            let bucket = denominator < 60 ? "≤1/60" : "1/\(max(60, (denominator / 250) * 250))"
+            return bucket
+        })
+        let iso = buckets({ record in
+            guard let value = record.iso else { return nil }
+            if value <= 400 { return "≤400" }
+            if value <= 1600 { return "401–1600" }
+            if value <= 6400 { return "1601–6400" }
+            return ">6400"
+        })
+
+        let autoWinners = usable.filter { bestIDs.contains(ObjectIdentifier($0)) }
+        let agreement: Double? = autoWinners.isEmpty ? nil : {
+            let pinned = usable.filter(\.isUserWinner)
+            guard !pinned.isEmpty else { return nil }
+            let overlap = pinned.filter { bestIDs.contains(ObjectIdentifier($0)) }.count
+            return Double(overlap) / Double(pinned.count)
+        }()
+
+        return StatisticsSnapshot(
+            total: usable.count,
+            kept: kept.count,
+            duplicates: groups.filter { $0.id != 0 && !$0.isReviewBatch }
+                .reduce(0) { $0 + max(0, $1.records.count - 1) },
+            reviewed: usable.filter { $0.isUserExcluded || $0.isUserKept || $0.isUserWinner || $0.rating > 0 }.count,
+            rawCount: usable.filter(\.isRaw).count,
+            cameras: cameras,
+            lenses: lenses,
+            scenes: scenes,
+            focalLengths: focal,
+            shutter: shutter,
+            iso: iso,
+            preferenceComparisons: PreferenceModel.shared.comparisonCount,
+            agreement: agreement
+        )
+    }
+}

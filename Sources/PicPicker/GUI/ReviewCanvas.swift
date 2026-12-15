@@ -72,6 +72,21 @@ struct OverviewGrid: View {
                 .pickerStyle(.menu)
                 .frame(width: 110)
 
+                Picker("场景", selection: Binding(
+                    get: { model.filter.scene?.rawValue ?? "" },
+                    set: { value in
+                        model.filter.scene = SceneKind(rawValue: value)
+                    }
+                )) {
+                    Text("全部场景").tag("")
+                    ForEach(SceneKind.allCases, id: \.rawValue) { scene in
+                        Text(scene.displayName).tag(scene.rawValue)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 108)
+
                 Toggle("只看未评星", isOn: $model.filter.onlyUnrated)
                     .toggleStyle(.checkbox)
                     .font(.caption)
