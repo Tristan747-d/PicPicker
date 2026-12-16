@@ -476,6 +476,16 @@ enum FileActions {
     static func readManifest(folder: URL) throws -> UndoManifest? {
         let url = folder.appendingPathComponent(manifestName)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        // 清单是本工具自己写的小文件；异常巨大的文件说明被替换，直接拒绝，
+        // 避免把整个文件读进内存。
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard size > 0, size <= 8 * 1024 * 1024 else {
+            throw NSError(
+                domain: "PicPicker",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "撤销记录异常（\(size) 字节），已拒绝读取"]
+            )
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try decoder.decode(UndoManifest.self, from: Data(contentsOf: url))
@@ -491,7 +501,14 @@ enum FileActions {
         }
 
         var report = UndoReport()
-        let entries = manifest.entries
+        // 撤销清单可能被外部改动；先校验每一项，拒绝越出项目目录的路径。
+        let entries: [RenameRecord] = manifest.entries.compactMap { entry in
+            guard let resolved = Self.sanitizedEntry(entry, inside: folder) else {
+                report.failures.append("撤销记录路径越界，已跳过：\(entry.originalName)")
+                return nil
+            }
+            return resolved
+        }
 
         // 1. Restore renamed files (and the tags of their winners).
         for entry in entries where entry.movedFrom == nil {
@@ -569,7 +586,8 @@ enum FileActions {
             }
             do {
                 try FinderTags.write(entry.previousTags, to: path)
-                report.restored.append("红标还原 \(entry.originalName)")
+                let kind = entry.movedFrom == "__redtag__" ? "红标" : "黄标"
+                report.restored.append("\(kind)还原 \(entry.originalName)")
             } catch {
                 report.failures.append("恢复标签失败 \(entry.originalName): \(error.localizedDescription)")
             }
@@ -593,6 +611,41 @@ enum FileActions {
             try? FileManager.default.removeItem(at: current)
             current = current.deletingLastPathComponent().standardizedFileURL
         }
+    }
+
+    /// 撤销清单里的路径必须是项目目录内的相对路径。
+    /// 拒绝绝对路径、`..`、空路径和带分隔符的文件名，防止撤销写到项目外。
+    private static func sanitizedEntry(_ entry: RenameRecord, inside folder: URL) -> RenameRecord? {
+        let directory = entry.directory.map { value -> String? in
+            value.isEmpty ? "" : PathSafety.safeRelativePath(value)
+        } ?? ""
+        guard let directory else { return nil }
+        guard let original = PathSafety.safeRelativePath(entry.originalName),
+              let renamed = PathSafety.safeRelativePath(entry.renamedName) else { return nil }
+
+        if let from = entry.movedFrom,
+           from != "__redtag__",
+           from != "__yellowtag__",
+           PathSafety.safeRelativePath(from) == nil {
+            return nil
+        }
+        if let to = entry.movedTo, PathSafety.safeRelativePath(to) == nil {
+            return nil
+        }
+
+        // 最终再确认拼出的路径仍在项目目录内，且没有被符号链接带出去。
+        let relative = directory.isEmpty ? renamed : "\(directory)/\(renamed)"
+        guard PathSafety.resolve(relative, in: folder) != nil else { return nil }
+        return RenameRecord(
+            originalName: original,
+            renamedName: renamed,
+            directory: directory.isEmpty ? nil : directory,
+            groupID: entry.groupID,
+            winner: entry.winner,
+            previousTags: entry.previousTags,
+            movedFrom: entry.movedFrom,
+            movedTo: entry.movedTo
+        )
     }
 
     /// 用户不可变标志（Finder 里“锁定”），改名和写标签都会被系统拒绝。

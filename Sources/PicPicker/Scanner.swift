@@ -24,6 +24,7 @@ enum ImageScanner {
         }
 
         var result: [URL] = []
+        let rootPath = folder.standardizedFileURL.resolvingSymlinksInPath().path
         for case let url as URL in enumerator {
             guard let values = try? url.resourceValues(forKeys: Set(keys)) else { continue }
             if values.isDirectory == true {
@@ -37,12 +38,23 @@ enum ImageScanner {
             let allowed = includingVideos ? allExtensions : supportedExtensions
             guard allowed.contains(ext) else { continue }
             guard values.isRegularFile == true, values.isHidden != true else { continue }
+            // 文件本身也可能是指向项目外的符号链接；改名/移动会作用到链接目标。
+            if values.isSymbolicLink == true,
+               !isInsideRoot(url, rootPath: rootPath) {
+                continue
+            }
             result.append(url)
         }
 
         return result.sorted {
             naturalCompare(relativePath(of: $0, in: folder), relativePath(of: $1, in: folder))
         }
+    }
+
+    /// 解析符号链接后仍位于项目目录内，才允许处理。
+    private static func isInsideRoot(_ url: URL, rootPath: String) -> Bool {
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+        return resolved == rootPath || resolved.hasPrefix(rootPath + "/")
     }
 }
 

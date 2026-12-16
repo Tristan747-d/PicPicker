@@ -323,7 +323,7 @@ enum Renderer {
 
         Terminal.write("\(Ansi.bold)\(AppVersion.displayName)\(Ansi.reset)\n")
         if let folder = snapshot.folder {
-            Terminal.write("文件夹  \(folder.path)\n")
+            Terminal.write("文件夹  \(DisplayWidth.plain(folder.path))\n")
         }
         Terminal.write(
             "识别 \(snapshot.summary.analyzed)/\(snapshot.summary.totalFound) 张 · "
@@ -364,7 +364,7 @@ enum Renderer {
                 let sharpness = String(format: "%.2f", record.sharpness)
                 let scene = record.scene.displayName
                 Terminal.write(
-                    "  \(prefix) \(record.sortKey) → \(record.plannedDisplayPath)\(suffix)"
+                    "  \(prefix) \(DisplayWidth.plain(record.sortKey)) → \(DisplayWidth.plain(record.plannedDisplayPath))\(suffix)"
                         + "\(Ansi.dim)  评分 \(score) · \(scene) · 曝光 \(exposure) · 对焦 \(sharpness)\(Ansi.reset)\n"
                 )
             }
@@ -386,11 +386,11 @@ enum Renderer {
             if !report.failures.isEmpty {
                 Terminal.write("\(Ansi.red)问题：\(Ansi.reset)\n")
                 for failure in report.failures {
-                    Terminal.write("  - \(failure)\n")
+                    Terminal.write("  - \(DisplayWidth.plain(failure))\n")
                 }
             }
             if let undoURL = report.undoURL {
-                Terminal.write("\(Ansi.dim)撤销记录: \(undoURL.path)\(Ansi.reset)\n")
+                Terminal.write("\(Ansi.dim)撤销记录: \(DisplayWidth.plain(undoURL.path))\(Ansi.reset)\n")
             }
         }
     }
@@ -873,7 +873,7 @@ enum TUI {
     private static func fallbackLines(for record: ImageRecord) -> [String] {
         var lines = ["", "\(Ansi.gray)无法在终端中渲染该图片，按 o 用默认看图程序打开。\(Ansi.reset)"]
         if let error = record.error {
-            lines.append("\(Ansi.red)\(error)\(Ansi.reset)")
+            lines.append("\(Ansi.red)\(DisplayWidth.plain(error))\(Ansi.reset)")
         }
         return lines
     }
@@ -1159,7 +1159,7 @@ enum GroupListScreen {
             "  \(Ansi.cyan)\(Ansi.bold)第 \(group.id) 组\(Ansi.reset)"
                 + "\(Ansi.gray) · \(group.records.count) 张重复"
                 + (group.isBurst ? " · \(Ansi.yellow)连拍\(Ansi.gray)" : "")
-                + " · 最佳 \(best.plannedDisplayPath)\(Ansi.reset)"
+                + " · 最佳 \(DisplayWidth.plain(best.plannedDisplayPath))\(Ansi.reset)"
                 + (best.isUserWinner ? "\(Ansi.cyan) (手动)\(Ansi.reset)" : "")
         )
         lines.append("")
@@ -1243,7 +1243,7 @@ enum GroupListScreen {
             parts.append("\(Ansi.yellow)文档/截屏类\(Ansi.reset)")
         }
         if let error = record.error {
-            parts.append("\(Ansi.red)\(error)\(Ansi.reset)")
+            parts.append("\(Ansi.red)\(DisplayWidth.plain(error))\(Ansi.reset)")
         }
         return parts.joined(separator: " · ")
     }

@@ -124,7 +124,19 @@ final class PreferenceModel {
         if payload.comparisons.count > 2000 {
             payload.comparisons.removeFirst(payload.comparisons.count - 2000)
         }
-        payload.weights = train(payload.comparisons)
+        let comparisons = payload.comparisons
+        lock.unlock()
+
+        // 训练要跑几百轮梯度下降；放在锁外，避免打分线程被卡住。
+        let trained = train(comparisons)
+
+        lock.lock()
+        // 训练期间可能有新的比较写入；只在样本数没变时采纳这次权重，
+        // 否则保留下一次训练的更新结果。
+        if payload.comparisons.count == comparisons.count, let trained {
+            payload.weights = trained.weights
+            payload.bias = trained.bias
+        }
         payload.updatedAt = Date()
         persist()
         lock.unlock()
@@ -179,7 +191,7 @@ final class PreferenceModel {
     }
 
     /// 批量梯度下降；样本很少，训练时间可忽略。
-    private func train(_ comparisons: [PreferenceComparison]) -> [Double]? {
+    private func train(_ comparisons: [PreferenceComparison]) -> (weights: [Double], bias: Double)? {
         guard comparisons.count >= Self.minimumComparisons else { return nil }
         var weights = [Double](repeating: 0, count: 18)
         var bias = 0.0
@@ -208,8 +220,7 @@ final class PreferenceModel {
             }
             bias += learningRate * biasGradient / count
         }
-        payload.bias = bias
-        return weights
+        return (weights, bias)
     }
 
     private func sigmoid(_ value: Double) -> Double {

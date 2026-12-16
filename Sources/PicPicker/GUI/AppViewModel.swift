@@ -191,11 +191,15 @@ final class AppViewModel: ObservableObject {
 
     private func signature(of snapshot: AppModel.Snapshot) -> String {
         let groupKey = snapshot.groups
-            .map { "\($0.id):\($0.records.count):\($0.winner.originalName)" }
+            .map { "\($0.id):\($0.records.count):\($0.winner.sortKey)" }
             .joined(separator: ",")
         let manualKey = snapshot.records
             .filter { $0.isUserExcluded || $0.isUserKept || $0.isUserWinner || $0.rating != 0 }
-            .map { "\($0.originalName):\($0.isUserExcluded):\($0.isUserKept):\($0.isUserWinner):\($0.rating)" }
+            .map { "\($0.sortKey):\($0.isUserExcluded):\($0.isUserKept):\($0.isUserWinner):\($0.rating)" }
+            .joined(separator: ",")
+        // 评分会随偏好学习变化；不带分数的话学完一对后界面不会刷新。
+        let scoreKey = snapshot.records
+            .map { "\($0.sortKey):\(Int(($0.score * 1000).rounded())):\($0.personalScore.map { Int($0.rounded()) } ?? -1)" }
             .joined(separator: ",")
         return [
             String(describing: snapshot.stage),
@@ -203,6 +207,7 @@ final class AppViewModel: ObservableObject {
             "\(snapshot.summary.groups)",
             groupKey,
             manualKey,
+            scoreKey,
             snapshot.progressNote,
             snapshot.visionNote,
             snapshot.applyReport?.failures.count.description ?? "-"
@@ -241,6 +246,10 @@ final class AppViewModel: ObservableObject {
         selectedRecordIDs.removeAll()
         showOverview = false
         filter = ReviewFilter()
+        preferencePair = nil
+        preferenceQueue = []
+        preferenceCompleted = 0
+        preferenceTotal = 0
         folder = url
         selectedGroupID = nil
         exclusionUndoStack.removeAll()
@@ -490,11 +499,12 @@ final class AppViewModel: ObservableObject {
         guard record !== loser else { return }
         model.recordPreference(winner: record, loser: loser)
         preferenceCompleted += 1
+        // recordPreference 会重算分组；先刷新快照，再让队列按最新记录校验。
+        refresh()
         advancePreferenceQueue()
         statusMessage = preferencePair == nil
             ? "本轮学习完成（累计 \(model.preferenceCount) 次）"
             : "已学习 \(preferenceCompleted)/\(preferenceTotal)，累计 \(model.preferenceCount) 次"
-        refresh()
     }
 
     func dismissPreferenceComparison() {
@@ -505,9 +515,22 @@ final class AppViewModel: ObservableObject {
     }
 
     /// 选完当前对后，自动进入下一对；队列空了才关闭。
+    /// 只在 MainActor 上调用，且调用前 `snapshot` 必须已是最新结果。
     private func advancePreferenceQueue() {
-        preferenceQueue.removeFirst()
-        preferencePair = preferenceQueue.first
+        if !preferenceQueue.isEmpty { preferenceQueue.removeFirst() }
+        // 学习会触发重新分组，队列里冻结的旧对象可能已经不在当前结果里。
+        // 逐对确认两张照片仍然有效，失效的直接跳过，避免弹出空图或死循环。
+        let validIDs = Set(snapshot.records.map(ObjectIdentifier.init))
+        while let next = preferenceQueue.first {
+            if validIDs.contains(ObjectIdentifier(next.0)),
+               validIDs.contains(ObjectIdentifier(next.1)),
+               next.0 !== next.1 {
+                preferencePair = next
+                return
+            }
+            preferenceQueue.removeFirst()
+        }
+        preferencePair = nil
     }
 
     /// 每组最多取一对，避免同一组反复出现；全部组打乱后顺序学习。
@@ -871,7 +894,15 @@ final class AppViewModel: ObservableObject {
     }
 
     var unapprovedPhotoCount: Int {
-        deletionCandidates.filter { FileManager.default.fileExists(atPath: $0.url.path) }.count
+        let candidateIDs = Set(deletionCandidates.map(ObjectIdentifier.init))
+        // 配对 JPG 会跟着 RAW 一起移入废纸篓，确认框里的数量必须把它们算进去，
+        // 否则用户批准 N 张、实际删掉 N+M 张。
+        return snapshot.records.filter { record in
+            let isCandidate = record.isCompanion
+                ? record.companionOf.map { candidateIDs.contains(ObjectIdentifier($0)) } ?? false
+                : candidateIDs.contains(ObjectIdentifier(record))
+            return isCandidate && FileManager.default.fileExists(atPath: record.url.path)
+        }.count
     }
 
     var passedPhotoCount: Int {
@@ -883,7 +914,10 @@ final class AppViewModel: ObservableObject {
                 result.insert(ObjectIdentifier(group.winner))
             })
         snapshot.records
-            .filter { !$0.isCompanion && ($0.isUserKept || $0.isUserWinner) }
+            // 用户明确保留或手动设为最佳的照片，即使仍属于某个重复组，也必须计入“通过”。
+            .filter {
+                !$0.isCompanion && ($0.isUserKept || $0.isUserWinner) && !$0.isUserExcluded
+            }
             .forEach { passed.insert(ObjectIdentifier($0)) }
         return passed.count
     }
@@ -894,7 +928,10 @@ final class AppViewModel: ObservableObject {
         let duplicateBestByID = Dictionary(
             uniqueKeysWithValues: groups
                 .filter { $0.id != 0 && !$0.isReviewBatch }
-                .flatMap { group in group.originalRecords.map { (ObjectIdentifier($0), ObjectIdentifier($0) == ObjectIdentifier(group.winner)) } }
+                .flatMap { group in
+                    let best = group.recommendedWinner ?? group.winner
+                    return group.originalRecords.map { (ObjectIdentifier($0), ObjectIdentifier($0) == ObjectIdentifier(best)) }
+                }
         )
         return snapshot.records.filter { record in
             guard !record.isCompanion else { return false }

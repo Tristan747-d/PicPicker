@@ -35,7 +35,9 @@ func writeStdout(_ text: String) {
             }
         }
     } else {
-        writeStdout(String(decoding: data, as: UTF8.self))
+        // 没有保存到原始句柄时（dup/open 失败）直接写标准输出；
+        // 以前这里递归调用自己，会栈溢出崩溃。
+        FileHandle.standardOutput.write(data)
     }
 }
 

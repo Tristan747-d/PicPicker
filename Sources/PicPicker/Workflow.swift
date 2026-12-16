@@ -25,6 +25,15 @@ enum XMPExporter {
             let label = isBest ? "Green" : (record.isUserExcluded ? "Red" : "Yellow")
             let xmp = document(for: record, rating: rating, label: label)
             let target = record.url.deletingPathExtension().appendingPathExtension("xmp")
+            // 已有第三方 XMP（用户在 Lightroom 里改过）时不覆盖，避免误删别人写的元数据。
+            if FileManager.default.fileExists(atPath: target.path) {
+                let existing = (try? String(contentsOf: target, encoding: .utf8)) ?? ""
+                if !existing.contains("picpicker:") {
+                    report.skipped += 1
+                    report.failures.append("\(record.originalName): 已存在非 PicPicker 的 XMP，跳过")
+                    continue
+                }
+            }
             // RAW 与 JPG 同名时，JPG 的 sidecar 会覆盖 RAW 的；只给每组最佳/RAW 写。
             if record.isJPG, records.contains(where: {
                 $0 !== record
@@ -36,6 +45,7 @@ enum XMPExporter {
                 continue
             }
             do {
+                // 先写临时文件再原子替换：中途崩溃不会留下半截 sidecar。
                 try xmp.write(to: target, atomically: true, encoding: .utf8)
                 report.written += 1
             } catch {
@@ -57,17 +67,26 @@ enum XMPExporter {
             xmlns:picpicker="https://github.com/tristan747/PicPicker/ns/1.0/">
            <xmp:Rating>\(rating)</xmp:Rating>
            <xmp:Label>\(label)</xmp:Label>
-           <xmp:CreateDate>\(date)</xmp:CreateDate>
+           <xmp:CreateDate>\(Self.xmlEscape(date))</xmp:CreateDate>
            <photoshop:Instructions>PicPicker 选片</photoshop:Instructions>
            <picpicker:Score>\(String(format: "%.3f", record.score))</picpicker:Score>
            <picpicker:Objective>\(String(format: "%.1f", record.objectiveScore))</picpicker:Objective>
-           <picpicker:Scene>\(record.scene.displayName)</picpicker:Scene>
+           <picpicker:Scene>\(Self.xmlEscape(record.scene.displayName))</picpicker:Scene>
            <picpicker:Personal>\(record.personalScore.map { String(format: "%.1f", $0) } ?? "untrained")</picpicker:Personal>
           </rdf:Description>
          </rdf:RDF>
         </x:xmpmeta>
         <?xpacket end="w"?>
         """
+    }
+
+    /// XML 特殊字符转义：文件名/相机名等用户可控文本不能直接进 XMP。
+    private static func xmlEscape(_ value: String) -> String {
+        value.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&apos;")
     }
 
     private static let iso: ISO8601DateFormatter = {
@@ -105,9 +124,21 @@ enum SelectionExporter {
         try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
     }
 
-    private static func csvEscape(_ value: String) -> String {
-        guard value.contains(",") || value.contains("\"") || value.contains("\n") else { return value }
-        return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+    /// CSV 转义：引号、逗号、换行之外，还要防公式注入。
+    /// 以 `= + - @ \t \r` 开头的单元格在 Excel/Numbers 里会被当成公式，
+    /// 文件名/相机名等用户可控文本必须前缀一个单引号中和掉。
+    /// 同时用于首列路径：文件名可能以 `=` 开头，Excel 会把整格当公式。
+    static func csvEscape(_ value: String) -> String {
+        var safe = value.replacingOccurrences(of: "\r", with: "")
+        safe = safe.replacingOccurrences(of: "\t", with: " ")
+        let needsQuote = safe.contains(",") || safe.contains("\"") || safe.contains("\n")
+        if safe.isEmpty { return "" }
+        let dangerousPrefix = ["=", "+", "-", "@"]
+        if let first = safe.first, dangerousPrefix.contains(String(first)) {
+            safe = "'" + safe
+        }
+        guard needsQuote else { return safe }
+        return "\"" + safe.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }
 }
 

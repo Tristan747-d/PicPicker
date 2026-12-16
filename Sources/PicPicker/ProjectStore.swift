@@ -287,7 +287,7 @@ final class AnalysisCacheStore {
     func loadRecords(folder: URL) -> [ImageRecord] {
         let entries = load(folder: folder)
         return entries.values.compactMap { cached in
-            let url = folder.appendingPathComponent(cached.relativePath)
+            guard let url = PathSafety.resolve(cached.relativePath, in: folder) else { return nil }
             guard FileManager.default.fileExists(atPath: url.path) else { return nil }
             let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             let size = Int64(values?.fileSize ?? 0)
@@ -334,7 +334,8 @@ final class AnalysisCacheStore {
 
         var entries: [String: CachedImageAnalysis] = [:]
         for record in records {
-            guard let cached = record.cacheSnapshot(relativeTo: folder) else { continue }
+            guard let cached = record.cacheSnapshot(relativeTo: folder),
+                  PathSafety.safeRelativePath(cached.relativePath) != nil else { continue }
             entries[cached.relativePath] = cached
         }
         let payload = Payload(folder: folder.path, savedAt: now, entries: entries)
@@ -370,6 +371,9 @@ struct ProjectManifest: Codable, Sendable {
 }
 
 enum ProjectStore {
+    /// 多个分析任务可能同时写同一份项目记录；串行化避免读到半写状态。
+    private static let lock = NSLock()
+
     static func all() -> [ProjectManifest] {
         let directory = ProjectPaths.root.appendingPathComponent("projects", isDirectory: true)
         let urls = (try? FileManager.default.contentsOfDirectory(
@@ -402,6 +406,8 @@ enum ProjectStore {
         groups: [PhotoGroup],
         stage: String
     ) {
+        lock.lock()
+        defer { lock.unlock() }
         let existing = load(folder: folder)
         var formats: [String: Int] = [:]
         var cameras: [String: Int] = [:]

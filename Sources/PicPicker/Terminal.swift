@@ -42,6 +42,7 @@ struct DisplayWidth {
     }
 
     static func truncate(_ text: String, to width: Int) -> String {
+        let text = plain(text)
         guard width > 0 else { return "" }
         var output = ""
         var used = 0
@@ -60,6 +61,14 @@ struct DisplayWidth {
         let visible = string(text)
         guard visible < width else { return truncate(text, to: width) }
         return text + String(repeating: " ", count: width - visible)
+    }
+
+    /// 文件名/错误信息来自磁盘，可能带 ESC 等控制字符，直接输出会伪造界面。
+    /// 去掉 C0/C1 控制字符（保留普通文本），用于所有用户可控文本。
+    static func plain(_ text: String) -> String {
+        String(text.unicodeScalars.filter { scalar in
+            !(0x00...0x1F).contains(scalar.value) && !(0x7F...0x9F).contains(scalar.value)
+        }.map(Character.init))
     }
 }
 

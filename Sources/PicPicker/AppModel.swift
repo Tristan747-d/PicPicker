@@ -72,7 +72,9 @@ final class AppModel: @unchecked Sendable {
     static let peopleMinimumPhotos = 30
     private var isPreview = false
     /// 分析期间持有系统活动断言，避免切到别的 App 后被 App Nap 降速或自动终止。
-    private var backgroundActivity: NSObjectProtocol?
+    /// 用计数而不是单个 token：并发 start/cancel 时不会重复 begin 或提前 end。
+    private var backgroundActivityCount = 0
+    private var backgroundActivityToken: NSObjectProtocol?
 
     init(
         threshold: Double,
@@ -233,6 +235,13 @@ final class AppModel: @unchecked Sendable {
                     if let sequence = parseFilenameSequence(record.originalName) {
                         record.sequenceNumber = sequence.number
                         record.sequenceKey = "\(record.relativeDirectory)|\(sequence.prefix)"
+                    }
+                    // 关闭 App 再打开时恢复人工选择（按相对路径 + 大小 + 修改时间校验）。
+                    if let entry = self.restoredEntry(for: record) {
+                        record.isUserExcluded = entry.excluded
+                        record.isUserKept = entry.kept
+                        record.isUserWinner = entry.winner
+                        record.rating = entry.rating
                     }
                 }
                 let ordered = analyzed.sorted { naturalCompare($0.sortKey, $1.sortKey) }
@@ -410,8 +419,9 @@ final class AppModel: @unchecked Sendable {
                     }
                 }
             } catch {
-                guard self.isCurrent(generation) else { return }
+                // 旧任务失败时也要释放自己持有的活动断言，否则会一直阻止 App Nap。
                 self.endBackgroundActivity()
+                guard self.isCurrent(generation) else { return }
                 self.fail(error.localizedDescription)
             }
         }
@@ -612,8 +622,11 @@ final class AppModel: @unchecked Sendable {
         mutate {
             record.isUserKept = true
             record.isUserExcluded = false
-            if !additive, let group = groups.first(where: { $0.records.contains { $0 === record } }) {
-                for member in group.records { member.isUserWinner = member === record }
+            // `keep` 用于红黄标/批量页的“这张要留”，不是“设为组内唯一最佳”。
+            // 以前会把同组其他照片的 isUserWinner 全部清掉，导致手动保留后
+            // 其余照片变成非最佳而被清理。这里只标记当前照片，不改动组内选择。
+            if !additive {
+                record.isUserWinner = false
             }
             recordPersisted([record])
             regenerateGroups()
@@ -929,7 +942,6 @@ final class AppModel: @unchecked Sendable {
     }
 
     func fail(_ message: String) {
-        endBackgroundActivity()
         mutate {
             self.stage = .failed(message)
             self.errorMessage = message
@@ -998,8 +1010,11 @@ final class AppModel: @unchecked Sendable {
     }
 
     private func beginBackgroundActivity() {
-        guard backgroundActivity == nil else { return }
-        backgroundActivity = ProcessInfo.processInfo.beginActivity(
+        lock.lock()
+        defer { lock.unlock() }
+        backgroundActivityCount += 1
+        guard backgroundActivityCount == 1 else { return }
+        backgroundActivityToken = ProcessInfo.processInfo.beginActivity(
             options: [
                 .userInitiated,
                 .idleSystemSleepDisabled,
@@ -1011,8 +1026,12 @@ final class AppModel: @unchecked Sendable {
     }
 
     private func endBackgroundActivity() {
-        guard let token = backgroundActivity else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard backgroundActivityCount > 0 else { return }
+        backgroundActivityCount -= 1
+        guard backgroundActivityCount == 0, let token = backgroundActivityToken else { return }
         ProcessInfo.processInfo.endActivity(token)
-        backgroundActivity = nil
+        backgroundActivityToken = nil
     }
 }
