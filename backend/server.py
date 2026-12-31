@@ -1,4 +1,4 @@
-"""筛图魔方方案后端服务（FastAPI + ONNX Runtime CoreML EP）。
+"""本地视觉加速后端服务（FastAPI + ONNX Runtime CoreML EP）。
 
 替代 PicPicker 的 Apple Vision 视觉层：SCRFD 人脸检测、ArcFace 嵌入、
 phash 感知哈希、基础质量指标，输出对齐 ImageRecord 的 JSON。

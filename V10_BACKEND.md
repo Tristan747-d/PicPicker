@@ -1,12 +1,11 @@
-# PicPicker V10 — 筛图魔方方案后端
+# PicPicker V10 — 本地视觉加速后端
 
-V10 把视觉分析层从 Apple Vision 换成筛图魔方方案的本地 Python 后端
+V10 把视觉分析层从 Apple Vision 换成一套本地 Python 视觉后端
 （FastAPI + ONNX Runtime CoreML EP），保留原有评分/分组/选片逻辑。
 
 ## 架构
 
-- `backend/face.py`：SCRFD 人脸检测 + ArcFace 嵌入 + 2d106 关键点，模型来自
-  `/Applications/筛图魔方.app/.../models`，用 `onnxruntime-silicon` 的 CoreML EP。
+- `backend/face.py`：SCRFD 人脸检测 + ArcFace 嵌入 + 2d106 关键点，模型来自本机安装的第三方模型包，用 `onnxruntime-silicon` 的 CoreML EP。
 - `backend/photo.py`：8×8 DCT 感知哈希（phash）、汉明距离、连拍分组。
 - `backend/server.py`：FastAPI 服务，端口 `127.0.0.1:8791`，`/health`、`/analyze`。
 - `Sources/PicPicker/BackendClient.swift`：把 CGImage 编码为 JPEG 发给后端，

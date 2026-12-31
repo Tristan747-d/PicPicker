@@ -1,7 +1,7 @@
-"""筛图魔方方案的人脸分析后端：SCRFD 检测 + ArcFace 嵌入 + 2d106 关键点 + 闭眼 CNN。
+"""人脸分析后端：SCRFD 检测 + ArcFace 嵌入 + 2d106 关键点 + 闭眼 CNN。
 
-模型来自 /Applications/筛图魔方.app 的 buffalo_l 包，用 onnxruntime(CoreML EP) 加载，
-不依赖 insightface Python 包。输出字段对齐 PicPicker ImageRecord 的视觉层。
+模型从 SMF_MODELS 环境变量指定的目录加载（buffalo_l 包），用 onnxruntime(CoreML EP)
+加载，不依赖 insightface Python 包。输出字段对齐 PicPicker ImageRecord 的视觉层。
 """
 from __future__ import annotations
 
@@ -11,9 +11,14 @@ import numpy as np
 import cv2
 import onnxruntime as ort
 
-MODELS = os.environ.get(
-    "SMF_MODELS",
-    "/Applications/筛图魔方.app/Contents/Resources/backend/_internal/models",
+_LOCAL_DEFAULT = os.path.join(
+    os.path.expanduser("~"),
+    "Library", "Application Support", "PicPicker", "models",
+)
+MODELS = (
+    os.environ.get("SMF_MODELS")
+    or os.environ.get("PICPICKER_MODELS")
+    or _LOCAL_DEFAULT
 )
 _PROVIDERS = ["CoreMLExecutionProvider", "CPUExecutionProvider"]
 

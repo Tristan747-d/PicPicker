@@ -66,7 +66,7 @@ Release 压缩包使用本机 ad-hoc 签名，尚未使用 Developer ID 公证�
 
 ## V10.1 更新
 
-- **V10 后端（筛图魔方方案）**：视觉层改用本地 Python + ONNX Runtime（CoreML EP）后端——SCRFD 人脸检测、ArcFace 嵌入、2d106 关键点、phash 感知哈希，替代 Apple Vision 的多个串行请求。`python3 backend/server.py` 启动，`--backend` 启用；后端不可用时自动回退 Apple Vision。
+- **V10 后端（本地视觉加速）**：视觉层改用本地 Python + ONNX Runtime（CoreML EP）后端——SCRFD 人脸检测、ArcFace 嵌入、2d106 关键点、phash 感知哈希，替代 Apple Vision 的多个串行请求。`python3 backend/server.py` 启动，`--backend` 启用；后端不可用时自动回退 Apple Vision。
 - **融合 V8.0.2 像素层指标**：后端一次返回曝光、死白/死黑、清晰度、色彩、噪声、dHash、缩略图签名，Swift 直接复用、跳过重复计算；原图缩到 448px 传输。
 - **提速**：2026 艺术节 100 张 JPG 全新目录 7.7s（V8.0.2 同批 24 张已 >120s），约 55×；曝光/清晰度等指标与 V8.0.2 数值一致，人脸检出更敏感。
 - 详见 `V10_BACKEND.md`。

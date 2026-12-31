@@ -3,7 +3,7 @@ import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 
-/// 筛图魔方方案后端客户端（V10）。
+/// 本地视觉加速后端客户端（V10）。
 ///
 /// 把 CGImage 编码成 JPEG 发给本地 FastAPI + ONNX Runtime(CoreML EP) 后端，
 /// 用 SCRFD 人脸检测 + ArcFace 嵌入 + phash 感知哈希替代 Apple Vision 的

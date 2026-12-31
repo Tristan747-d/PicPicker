@@ -233,7 +233,7 @@ enum ImageAnalyzer {
                 throw AnalyzerError.cannotRender(url.lastPathComponent)
             }
 
-            // V10 后端（筛图魔方方案：SCRFD + ArcFace + phash，ONNX CoreML EP）
+            // V10 后端（本地视觉加速：SCRFD + ArcFace + phash，ONNX CoreML EP）
             // 可用时用其结果替代 Apple Vision 的多个串行请求，视觉层从秒级降到几十毫秒。
             // 后端不可用或失败时回退原有 Vision 路径，功能不变。
             let backend = await BackendClient.analyze(image, name: record.originalName, isRaw: record.isRaw)
