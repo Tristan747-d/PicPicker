@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 
 APP_NAME="PicPicker"
 BUNDLE_ID="com.tristan.picpicker"
-VERSION="10.1"
+VERSION="10.1.1"
 BUILD_NUMBER="1"
 
 echo "==> 编译 release"
