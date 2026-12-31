@@ -13,6 +13,7 @@ struct CachedImageAnalysis: Codable, Sendable {
     var signature: ThumbnailSignature?
     var colorSignature: ColorSignature?
     var dHash: UInt64?
+    var backendAnalyzed = false
     var aesthetics: Double?
     var isUtility = false
     var sharpness = 0.0
@@ -78,7 +79,9 @@ struct CachedImageAnalysis: Codable, Sendable {
 
 extension ImageRecord {
     func cacheSnapshot(relativeTo folder: URL? = nil) -> CachedImageAnalysis? {
-        guard isAnalyzed, let featurePrint, let signature else { return nil }
+        guard isAnalyzed else { return nil }
+        // 后端路径没有 featurePrint，但只要有签名/dHash 或 backendAnalyzed 即可持久化。
+        guard backendAnalyzed || (featurePrint != nil && signature != nil) else { return nil }
         let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         let size = Int64(values?.fileSize ?? 0)
         let modified = values?.contentModificationDate?.timeIntervalSince1970 ?? 0
@@ -91,6 +94,7 @@ extension ImageRecord {
             signature: signature,
             colorSignature: colorSignature,
             dHash: dHash,
+            backendAnalyzed: backendAnalyzed,
             aesthetics: aesthetics,
             isUtility: isUtility,
             sharpness: sharpness,
@@ -160,6 +164,7 @@ extension ImageRecord {
         signature = cached.signature
         colorSignature = cached.colorSignature
         dHash = cached.dHash
+        backendAnalyzed = cached.backendAnalyzed
         aesthetics = cached.aesthetics
         isUtility = cached.isUtility
         sharpness = cached.sharpness

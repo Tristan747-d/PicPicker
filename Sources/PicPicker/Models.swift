@@ -6,7 +6,7 @@ import Vision
 /// 命令行直接运行时没有 bundle 版本，退回源码里的默认值。
 enum AppVersion {
     /// 与 `build_app.sh` 的 `VERSION` 保持一致；只影响未打包运行时的显示。
-    private static let fallback = "8.0"
+    private static let fallback = "8.0.2"
 
     static let displayName: String = {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
@@ -39,6 +39,10 @@ struct Options {
     var videoNote: String?
     /// 轻量模式：关掉人像分组、文档文字识别与镜片污渍检测。
     var noPeople = false
+    /// V10：启用筛图魔方方案后端（SCRFD + ArcFace + phash，ONNX CoreML EP）。
+    var backend = false
+    /// 后端地址，默认 http://127.0.0.1:8791。
+    var backendEndpoint: String = BackendClient.defaultEndpoint
     var showHelp: Bool = false
     /// 强制使用 SwiftUI 图形界面（Finder 双击时会自动进入）。
     var gui = false
@@ -75,6 +79,8 @@ struct Options {
       --video-note <文件> --video 时把封面帧时间点写进文件（供 ffmpeg -ss 使用）
       --gui               打开图形界面（Finder 双击 .app 时自动使用）
       --no-people         轻量模式：跳过人像分组、文档文字识别与镜片污渍检测
+      --backend           V10：启用筛图魔方方案后端（SCRFD+ArcFace+phash，ONNX CoreML EP）加速视觉层
+      --backend-endpoint <地址>  后端地址，默认 http://127.0.0.1:8791
       --clear-cache       清空当前文件夹的分析缓存与项目记录
       --export-xmp        分析后为照片写入 XMP sidecar（星级/颜色标签），不改原图
       --stats             输出统计 JSON（需与 --folder 一起使用）
@@ -170,6 +176,12 @@ struct Options {
                 }
             case "--no-people":
                 options.noPeople = true
+            case "--backend":
+                options.backend = true
+            case "--backend-endpoint":
+                if let value = nextValue(arg) {
+                    options.backendEndpoint = value
+                }
             case "--gui":
                 options.gui = true
             case "--clear-cache":
@@ -203,6 +215,9 @@ final class ImageRecord: @unchecked Sendable {
     /// 内容近似判定的像素级签名：缩略亮度 + 梯度图。
     var signature: ThumbnailSignature?
     var dHash: UInt64?
+    /// V10 后端（筛图魔方方案）完成视觉分析的标记：后端路径不产生 Apple Vision
+    /// 的 featurePrint，用该标记让记录同样通过 `isAnalyzed` 门槛，聚类回退到 dHash。
+    var backendAnalyzed = false
     var aesthetics: Double?
     var isUtility = false
     var sharpness = 0.0
@@ -318,7 +333,7 @@ final class ImageRecord: @unchecked Sendable {
     static let jpegExtensions: Set<String> = ["jpg", "jpeg", "jpe"]
 
     var isAnalyzed: Bool {
-        featurePrint != nil
+        featurePrint != nil || backendAnalyzed
     }
 
     var isHighISOJPG: Bool {

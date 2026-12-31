@@ -353,6 +353,11 @@ struct ReviewView: View {
                 return nil
             }
             guard !model.showOverview, let record = model.keyboardTargetRecord else { return event }
+            if key == "a" {
+                guard let group = model.selectedGroup, let best = group.recommendedWinner ?? group.winner as ImageRecord? else { return event }
+                model.setWinner(best)
+                return nil
+            }
             if key == "p" {
                 let additive = event.modifierFlags.contains(.shift)
                 if model.selectedGroup?.id == 0 || model.selectedGroup?.isReviewBatch == true

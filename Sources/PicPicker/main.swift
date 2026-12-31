@@ -76,6 +76,8 @@ Preprocess.blurRelativeCutoff = options.blurRatio
 Preprocess.eyeClosedRatio = options.eyeRatio
 // `--no-people` 当作“轻量模式”：连文档文字识别和镜片污渍检测一起跳过。
 ImageAnalyzer.skipsExtraMetrics = options.noPeople
+BackendClient.enabled = options.backend
+BackendClient.endpoint = options.backendEndpoint
 
 if options.showHelp {
     writeStdout(Options.usage + "\n")

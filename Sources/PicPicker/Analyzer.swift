@@ -233,7 +233,42 @@ enum ImageAnalyzer {
                 throw AnalyzerError.cannotRender(url.lastPathComponent)
             }
 
-            let metrics = await visionMetrics(for: image)
+            // V10 后端（筛图魔方方案：SCRFD + ArcFace + phash，ONNX CoreML EP）
+            // 可用时用其结果替代 Apple Vision 的多个串行请求，视觉层从秒级降到几十毫秒。
+            // 后端不可用或失败时回退原有 Vision 路径，功能不变。
+            let backend = await BackendClient.analyze(image, name: record.originalName)
+            let metrics: VisionMetrics
+            if let backend, backend.faceCount >= 0 {
+                metrics = VisionMetrics(
+                    featurePrint: nil,
+                    aesthetics: nil,
+                    isUtility: false,
+                    faceQuality: backend.faceQuality,
+                    faceCount: backend.faceCount,
+                    salientRect: backend.primaryFaceRect.map { r in
+                        CGRect(x: r.x, y: 1.0 - r.y - r.height,
+                               width: r.width, height: r.height)
+                    },
+                    primaryFaceRect: backend.primaryFaceRect.map { r in
+                        CGRect(x: r.x, y: 1.0 - r.y - r.height,
+                               width: r.width, height: r.height)
+                    },
+                    eyesClosed: backend.eyesClosed,
+                    eyeRatio: nil,
+                    headCutoff: backend.headCutoff,
+                    isDocument: false,
+                    horizonAngle: nil,
+                    smudgeConfidence: nil,
+                    documentTextArea: nil,
+                    scene: .unknown
+                )
+                record.dHash = backend.dHash
+                record.meanLuma = backend.meanLuma
+                record.sharpnessRaw = backend.sharpnessRaw
+                record.backendAnalyzed = true
+            } else {
+                metrics = await visionMetrics(for: image)
+            }
             let labels = await ImageAnalyzer.sceneLabels(for: image)
             record.featurePrint = metrics.featurePrint
             record.aesthetics = metrics.aesthetics
