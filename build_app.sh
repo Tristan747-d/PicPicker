@@ -44,6 +44,12 @@ if [ ! -f "$BUILD_DIR/AppIcon.icns" ] || [ tools/make_icon.py -nt "$BUILD_DIR/Ap
   cp "$BUILD_DIR/AppIcon.icns" "$RESOURCES/AppIcon.icns"
 fi
 
+echo "==> 打包视觉加速后端"
+BACKEND_SRC="$RESOURCES/backend"
+mkdir -p "$BACKEND_SRC"
+cp backend/face.py backend/photo.py backend/pixels.py backend/server.py "$BACKEND_SRC/"
+cp backend/bench.py "$BACKEND_SRC/" 2>/dev/null || true
+
 echo "==> 写入 Info.plist"
 cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

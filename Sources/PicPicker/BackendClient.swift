@@ -12,8 +12,9 @@ import UniformTypeIdentifiers
 enum BackendClient {
     static let defaultEndpoint = "http://127.0.0.1:8791"
 
-    /// 进程级开关，由命令行 `--backend` / 设置项打开；关闭或后端不可用时走 Vision。
-    nonisolated(unsafe) static var enabled = false
+    /// 进程级开关：App 内默认开启（`ensureStarted()` 会探测/拉起后端），
+    /// 后端不可用时静默回退 Apple Vision。命令行 `--backend` 可强制启用。
+    nonisolated(unsafe) static var enabled = true
     static var endpoint: String = defaultEndpoint
 
     struct Result {
@@ -72,6 +73,128 @@ enum BackendClient {
 
     private static let lock = NSLock()
     private static var available: Bool?
+    private static var launchAttempted = false
+
+    /// App 启动时调用：探测后端，没起就自动拉起 `backend/server.py`（随 App 打包）。
+    /// 拉起失败不影响使用，`analyze` 会静默回退 Vision。
+    static func ensureStarted() {
+        log("ensureStarted called enabled=\(enabled)")
+        guard enabled else { return }
+        if isAvailable() {
+            log("backend already up")
+            return
+        }
+        lock.lock()
+        if launchAttempted {
+            lock.unlock()
+            log("launch already attempted")
+            return
+        }
+        launchAttempted = true
+        lock.unlock()
+        if startServerProcess() {
+            log("server process launched")
+            // 给 uvicorn 一点启动时间，再探测一次。
+            Thread.sleep(forTimeInterval: 2.0)
+            resetAvailability()
+            log("probe after launch: \(isAvailable())")
+        } else {
+            log("startServerProcess failed (script=\(locateBackendScript() ?? "nil"), python=\(findPython()))")
+        }
+    }
+
+    private static func log(_ message: String) {
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/picpicker-backend.log")
+        let line = "\(Date().timeIntervalSince1970) [backend] \(message)\n"
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let handle = try? FileHandle(forWritingTo: url) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: Data(line.utf8))
+        } else {
+            try? Data(line.utf8).write(to: url)
+        }
+    }
+
+    private static func resetAvailability() {
+        lock.lock()
+        available = nil
+        lock.unlock()
+    }
+
+    /// 在 App 资源或源码目录中找到 backend/server.py 并后台启动。
+    private static func startServerProcess() -> Bool {
+        guard let script = locateBackendScript() else { return false }
+        let python = findPython()
+        guard !python.isEmpty else { return false }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: python)
+        process.arguments = [script]
+        process.currentDirectoryURL = URL(fileURLWithPath: script).deletingLastPathComponent()
+        var env = ProcessInfo.processInfo.environment
+        // 后端模型目录：环境变量优先，默认 ~/Library/Application Support/PicPicker/models。
+        if env["PICPICKER_MODELS"] == nil, env["SMF_MODELS"] == nil {
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            env["PICPICKER_MODELS"] = "\(home)/Library/Application Support/PicPicker/models"
+        }
+        process.environment = env
+        let logDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs")
+        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let logURL = logDir.appendingPathComponent("picpicker-backend.log")
+        if let handle = try? FileHandle(forWritingTo: logURL) {
+            _ = try? handle.seekToEnd()
+            process.standardOutput = handle
+            process.standardError = handle
+        } else {
+            FileManager.default.createFile(atPath: logURL.path, contents: nil)
+            if let handle = FileHandle(forWritingAtPath: logURL.path) {
+                process.standardOutput = handle
+                process.standardError = handle
+            }
+        }
+        do {
+            try process.run()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// 按优先级找 backend/server.py：App 资源 > 可执行文件同目录 > 源码目录。
+    private static func locateBackendScript() -> String? {
+        let fm = FileManager.default
+        var candidates: [String] = []
+        if let res = Bundle.main.resourceURL?.path {
+            candidates.append("\(res)/backend/server.py")
+        }
+        let exeDir = URL(fileURLWithPath: CommandLine.arguments[0])
+            .resolvingSymlinksInPath()
+            .deletingLastPathComponent()
+        candidates.append("\(exeDir.path)/backend/server.py")
+        candidates.append("\(exeDir.path)/../Resources/backend/server.py")
+        candidates.append(fm.currentDirectoryPath + "/backend/server.py")
+        for path in candidates {
+            if fm.fileExists(atPath: path) { return path }
+        }
+        return nil
+    }
+
+    private static func findPython() -> String {
+        let fm = FileManager.default
+        let guesses = [
+            "/Library/Frameworks/Python.framework/Versions/3.14/bin/python3",
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/usr/bin/python3",
+        ]
+        for path in guesses where fm.isExecutableFile(atPath: path) {
+            return path
+        }
+        return ""
+    }
 
     /// 探测后端是否可用（只做一次健康检查并缓存）。
     static func isAvailable() -> Bool {

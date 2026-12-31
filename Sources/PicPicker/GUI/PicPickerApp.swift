@@ -54,6 +54,7 @@ struct PicPickerApp: App {
                     }
                 }
                 .task {
+                    BackendClient.ensureStarted()
                     if let folder = PicPickerOpenFolderRouter.takePendingFolder() {
                         model.open(folder: folder)
                         return

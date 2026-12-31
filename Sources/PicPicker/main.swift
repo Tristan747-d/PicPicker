@@ -76,7 +76,10 @@ Preprocess.blurRelativeCutoff = options.blurRatio
 Preprocess.eyeClosedRatio = options.eyeRatio
 // `--no-people` 当作“轻量模式”：连文档文字识别和镜片污渍检测一起跳过。
 ImageAnalyzer.skipsExtraMetrics = options.noPeople
-BackendClient.enabled = options.backend
+// 命令行模式：`--backend` 显式开启；GUI 模式在 PicPickerApp 里默认开启。
+if options.backend {
+    BackendClient.enabled = true
+}
 BackendClient.endpoint = options.backendEndpoint
 
 if options.showHelp {
