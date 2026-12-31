@@ -335,6 +335,12 @@ final class AppViewModel: ObservableObject {
         // 也避免仅因剩下一张未标记照片而继续显示一个“重复组”。
         let duplicateGroups = snapshot.baseGroups.compactMap { group -> PhotoGroup? in
             let members = group.records.filter { !flaggedIDs.contains(ObjectIdentifier($0)) }
+            // 剔除红/黄标后只剩 1 张，不再算重复组；除非用户手动保留/指定最佳，
+            // 否则把这张放回未分组批量审阅（任何真实重复组至少有 2 张合格成员）。
+            if members.count <= 1,
+               members.allSatisfy({ !$0.isUserKept && !$0.isUserWinner }) {
+                return nil
+            }
             let eligible = members.filter { !$0.isUserExcluded }
             let pinned = eligible.filter(\.isUserWinner)
             let candidates = pinned.isEmpty ? eligible : pinned
@@ -362,10 +368,17 @@ final class AppViewModel: ObservableObject {
             return batch
         }
 
-        guard !flagged.isEmpty else { return duplicateGroups + reviewBatches }
+        // 推荐最佳分数最高的重复组排到最前（“最优组默认第一个”），其余保持原顺序。
+        let rankedDuplicates = duplicateGroups.sorted { lhs, rhs in
+            let l = (lhs.recommendedWinner ?? lhs.winner).score
+            let r = (rhs.recommendedWinner ?? rhs.winner).score
+            if abs(l - r) > 0.0001 { return l > r }
+            return lhs.id < rhs.id
+        }
+        guard !flagged.isEmpty else { return rankedDuplicates + reviewBatches }
         let winner = flagged.max { $0.score < $1.score } ?? flagged[0]
         let priorityGroup = PhotoGroup(id: 0, records: flagged, winner: winner)
-        return [priorityGroup] + duplicateGroups + reviewBatches
+        return [priorityGroup] + rankedDuplicates + reviewBatches
     }
 
     var selectedGroup: PhotoGroup? {
