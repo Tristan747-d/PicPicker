@@ -210,6 +210,7 @@ final class AppViewModel: ObservableObject {
             scoreKey,
             snapshot.progressNote,
             snapshot.visionNote,
+            snapshot.visionFallback ? "1" : "0",
             snapshot.applyReport?.failures.count.description ?? "-"
         ].joined(separator: "|")
     }

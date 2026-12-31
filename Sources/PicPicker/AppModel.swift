@@ -25,6 +25,8 @@ final class AppModel: @unchecked Sendable {
         var isPreview: Bool
         /// 本次扫描复用的磁盘缓存张数。
         var reusedFromDisk: Int
+        /// 本次扫描是否回退到 Apple Vision（后端不可用/失败）。
+        var visionFallback: Bool
     }
 
     private let lock = NSLock()
@@ -123,7 +125,8 @@ final class AppModel: @unchecked Sendable {
             visionNote: visionNote,
             peopleSlow: peopleSeconds > 3,
             isPreview: isPreview,
-            reusedFromDisk: reusedFromDisk
+            reusedFromDisk: reusedFromDisk,
+            visionFallback: BackendClient.usedVisionFallback
         )
     }
 
@@ -162,6 +165,7 @@ final class AppModel: @unchecked Sendable {
     }
 
     func start(folder: URL) {
+        BackendClient.resetFallbackFlag()
         setFolder(folder)
         beginBackgroundActivity()
         let generation: Int = mutateReturning {

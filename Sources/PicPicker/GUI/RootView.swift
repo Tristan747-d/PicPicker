@@ -285,7 +285,8 @@ struct ReviewView: View {
                     stage: model.snapshot.stage,
                     note: model.snapshot.progressNote,
                     fraction: progressFraction,
-                    detail: progressLabel
+                    detail: progressLabel,
+                    visionFallback: model.snapshot.visionFallback
                 )
             }
         }
@@ -449,6 +450,7 @@ private struct AnalysisProgressCard: View {
     let note: String
     let fraction: Double
     let detail: String
+    let visionFallback: Bool
 
     @State private var sweep = false
     @State private var glow = false
@@ -543,6 +545,11 @@ private struct AnalysisProgressCard: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 12)
+                    if visionFallback {
+                        Text("Vision 模式")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.red)
+                    }
                     if fraction > 0 {
                         Text("\(Int(fraction * 100))%")
                             .monospacedDigit()

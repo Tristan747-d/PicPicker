@@ -17,6 +17,24 @@ enum BackendClient {
     nonisolated(unsafe) static var enabled = true
     static var endpoint: String = defaultEndpoint
 
+    /// 最近一次分析是否回退到了 Apple Vision（后端启用但请求失败 / 不可用）。
+    /// UI 用它在进度条旁红字标注「Vision 模式」。
+    nonisolated(unsafe) static var usedVisionFallback = false
+    private static let fallbackLock = NSLock()
+
+    private static func markVisionFallback() {
+        fallbackLock.lock()
+        usedVisionFallback = true
+        fallbackLock.unlock()
+    }
+
+    /// 每次新扫描前清零回退标记。
+    static func resetFallbackFlag() {
+        fallbackLock.lock()
+        usedVisionFallback = false
+        fallbackLock.unlock()
+    }
+
     struct Result {
         var faceCount = 0
         var primaryFaceRect: NormalizedRect?
@@ -231,7 +249,11 @@ enum BackendClient {
 
     /// 分析单张图，返回后端视觉层结果；失败返回 nil 交由上层回退 Vision。
     static func analyze(_ image: CGImage, name: String = "", isRaw: Bool = false) async -> Result? {
-        guard enabled, isAvailable() else { return nil }
+        guard enabled else { return nil }
+        if !isAvailable() {
+            markVisionFallback()
+            return nil
+        }
         guard let small = downscale(image, maxPixel: 448) else { return nil }
         guard let jpeg = encodeJPEG(small) else { return nil }
         let b64 = jpeg.base64EncodedString()
@@ -245,12 +267,19 @@ enum BackendClient {
         request.timeoutInterval = 30
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                markVisionFallback()
+                return nil
+            }
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let records = json["records"] as? [[String: Any]],
-                  let first = records.first else { return nil }
+                  let first = records.first else {
+                markVisionFallback()
+                return nil
+            }
             return parse(first)
         } catch {
+            markVisionFallback()
             return nil
         }
     }
