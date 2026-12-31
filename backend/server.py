@@ -19,6 +19,16 @@ from pydantic import BaseModel
 
 from face import FaceAnalyzer
 from photo import compute_phash, hamming_distance, group_similar
+from pixels import (
+    exposure_metrics,
+    tone_clipping,
+    laplacian_variance,
+    color_metrics,
+    noise_estimate,
+    d_hash,
+    thumbnail_signature,
+    color_signature,
+)
 
 app = FastAPI(title="PicPicker V10 backend", version="10.0")
 _analyzer: FaceAnalyzer | None = None
@@ -44,6 +54,7 @@ class ImageItem(BaseModel):
     capture_date: float | None = None
     seq: int | None = None
     score: float = 0.0
+    is_raw: bool = False
 
 
 class AnalyzeRequest(BaseModel):
@@ -84,9 +95,25 @@ def _analyze_one(item: ImageItem, fa: FaceAnalyzer) -> dict[str, Any]:
         head_cutoff = (y2 / h) > 0.98
 
     phash = compute_phash(gray)
-    # 基础曝光/清晰度（供 Swift 复用或兜底）
-    mean_l = float(gray.mean()) / 255.0
-    sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+    # 主体区域：有人脸用扩展后的人脸框（padding 0.18，与 V8.0.2 一致），
+    # 无人脸用全图，让清晰度与 V8.0.2 的显著性区域语义对齐。
+    salient_pixel_rect = None
+    if primary_rect is not None:
+        nx, ny, nw, nh = primary_rect
+        pad_w, pad_h = nw * 0.18, nh * 0.18
+        x0 = max(0.0, nx - pad_w)
+        y0 = max(0.0, ny - pad_h)
+        x1 = min(1.0, nx + nw + pad_w)
+        y1 = min(1.0, ny + nh + pad_h)
+        salient_pixel_rect = (int(x0 * w), int(y0 * h), int((x1 - x0) * w), int((y1 - y0) * h))
+    sharpness_raw = laplacian_variance(gray, salient_pixel_rect)
+
+    exposure = exposure_metrics(gray)
+    tone = tone_clipping(gray, is_raw=item.is_raw)
+    color = color_metrics(img)
+    noise = noise_estimate(gray)
+    dhash_value = d_hash(gray)
 
     return {
         "name": item.name,
@@ -97,13 +124,18 @@ def _analyze_one(item: ImageItem, fa: FaceAnalyzer) -> dict[str, Any]:
         "faceQuality": face_quality,
         "embedding": embedding,
         "phash": phash,
-        "dHash": int(compute_phash(gray, 8)),
-        "meanLuma": mean_l,
-        "sharpnessRaw": sharp,
+        "dHash": dhash_value,
+        "exposure": exposure,
+        "tone": tone,
+        "color": color,
+        "noiseEstimate": noise,
+        "sharpnessRaw": sharpness_raw,
         "_face_t": round(face_t, 4),
         "capture_date": item.capture_date,
         "seq": item.seq,
         "score": item.score,
+        "thumbnailSignature": thumbnail_signature(gray),
+        "colorSignature": color_signature(img),
     }
 
 

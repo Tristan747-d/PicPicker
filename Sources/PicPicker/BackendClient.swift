@@ -27,6 +27,47 @@ enum BackendClient {
         var meanLuma = 0.5
         var sharpnessRaw = 0.0
         var embedding: [Float]?
+        // V8.0.2 像素层指标的下放结果：后端一次算完，Swift 直接复用。
+        struct Exposure {
+            var mean = 0.5
+            var standardDeviation = 0.0
+            var clippedFraction = 0.0
+            var shadowClippedFraction = 0.0
+            var highlightClippedFraction = 0.0
+            var score = 0.5
+        }
+        struct Tone {
+            var whiteFraction = 0.0
+            var blackFraction = 0.0
+            var isDeadWhite = false
+            var isDeadBlack = false
+            var highlightRecoverable = false
+            var shadowRecoverable = false
+        }
+        struct Color {
+            var saturation = 0.0
+            var colorfulness = 0.0
+            var cast = 0.0
+            var redClippedFraction = 0.0
+            var greenClippedFraction = 0.0
+            var blueClippedFraction = 0.0
+        }
+        struct Signature {
+            var luma: [UInt8] = []
+            var edge: [UInt8] = []
+            var coarse: [UInt8] = []
+        }
+        struct ColorSignatureData {
+            var red: [UInt8] = []
+            var green: [UInt8] = []
+            var blue: [UInt8] = []
+        }
+        var exposure = Exposure()
+        var tone = Tone()
+        var color = Color()
+        var noiseEstimate = 0.0
+        var thumbnail: Signature?
+        var colorSignatureData: ColorSignatureData?
     }
 
     private static let lock = NSLock()
@@ -66,11 +107,12 @@ enum BackendClient {
     }
 
     /// 分析单张图，返回后端视觉层结果；失败返回 nil 交由上层回退 Vision。
-    static func analyze(_ image: CGImage, name: String = "") async -> Result? {
+    static func analyze(_ image: CGImage, name: String = "", isRaw: Bool = false) async -> Result? {
         guard enabled, isAvailable() else { return nil }
-        guard let data = encodeJPEG(image) else { return nil }
-        let b64 = data.base64EncodedString()
-        let body = ["images": [["name": name, "image_b64": b64]]]
+        guard let small = downscale(image, maxPixel: 448) else { return nil }
+        guard let jpeg = encodeJPEG(small) else { return nil }
+        let b64 = jpeg.base64EncodedString()
+        let body = ["images": [["name": name, "image_b64": b64, "is_raw": isRaw]]]
         guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return nil }
         guard let url = URL(string: endpoint + "/analyze") else { return nil }
         var request = URLRequest(url: url)
@@ -98,8 +140,60 @@ enum BackendClient {
         r.faceQuality = json["faceQuality"] as? Double
         r.meanLuma = json["meanLuma"] as? Double ?? 0.5
         r.sharpnessRaw = json["sharpnessRaw"] as? Double ?? 0.0
+        r.noiseEstimate = json["noiseEstimate"] as? Double ?? 0.0
         if let ph = json["phash"] as? UInt64 { r.phash = ph }
         if let dh = json["dHash"] as? UInt64 { r.dHash = dh }
+        if let exp = json["exposure"] as? [String: Any] {
+            r.exposure = Result.Exposure(
+                mean: exp["mean"] as? Double ?? 0.5,
+                standardDeviation: exp["standardDeviation"] as? Double ?? 0,
+                clippedFraction: exp["clippedFraction"] as? Double ?? 0,
+                shadowClippedFraction: exp["shadowClippedFraction"] as? Double ?? 0,
+                highlightClippedFraction: exp["highlightClippedFraction"] as? Double ?? 0,
+                score: exp["score"] as? Double ?? 0.5
+            )
+            r.meanLuma = r.exposure.mean
+        }
+        if let tone = json["tone"] as? [String: Any] {
+            r.tone = Result.Tone(
+                whiteFraction: tone["whiteFraction"] as? Double ?? 0,
+                blackFraction: tone["blackFraction"] as? Double ?? 0,
+                isDeadWhite: tone["isDeadWhite"] as? Bool ?? false,
+                isDeadBlack: tone["isDeadBlack"] as? Bool ?? false,
+                highlightRecoverable: tone["highlightRecoverable"] as? Bool ?? false,
+                shadowRecoverable: tone["shadowRecoverable"] as? Bool ?? false
+            )
+        }
+        if let color = json["color"] as? [String: Any] {
+            r.color = Result.Color(
+                saturation: color["saturation"] as? Double ?? 0,
+                colorfulness: color["colorfulness"] as? Double ?? 0,
+                cast: color["cast"] as? Double ?? 0,
+                redClippedFraction: color["redClippedFraction"] as? Double ?? 0,
+                greenClippedFraction: color["greenClippedFraction"] as? Double ?? 0,
+                blueClippedFraction: color["blueClippedFraction"] as? Double ?? 0
+            )
+        }
+        if let sig = json["thumbnailSignature"] as? [String: Any],
+           let luma = sig["luma"] as? [Int],
+           let edge = sig["edge"] as? [Int],
+           let coarse = sig["coarse"] as? [Int] {
+            r.thumbnail = Result.Signature(
+                luma: luma.map { UInt8(clamping: $0) },
+                edge: edge.map { UInt8(clamping: $0) },
+                coarse: coarse.map { UInt8(clamping: $0) }
+            )
+        }
+        if let cs = json["colorSignature"] as? [String: Any],
+           let red = cs["red"] as? [Int],
+           let green = cs["green"] as? [Int],
+           let blue = cs["blue"] as? [Int] {
+            r.colorSignatureData = Result.ColorSignatureData(
+                red: red.map { UInt8(clamping: $0) },
+                green: green.map { UInt8(clamping: $0) },
+                blue: blue.map { UInt8(clamping: $0) }
+            )
+        }
         if let rect = json["primaryFaceRect"] as? [Double], rect.count == 4 {
             r.primaryFaceRect = NormalizedRect(
                 x: rect[0], y: rect[1], width: rect[2], height: rect[3]
@@ -120,5 +214,26 @@ enum BackendClient {
         CGImageDestinationAddImage(dest, image, nil)
         CGImageDestinationFinalize(dest)
         return mutable.length > 0 ? Data(mutable) : nil
+    }
+
+    /// 把大图缩到 maxPixel 以内，供后端视觉层使用。
+    private static func downscale(_ image: CGImage, maxPixel: Int) -> CGImage? {
+        let maxSide = max(image.width, image.height)
+        guard maxSide > maxPixel else { return image }
+        let scale = Double(maxPixel) / Double(maxSide)
+        let width = max(1, Int(Double(image.width) * scale))
+        let height = max(1, Int(Double(image.height) * scale))
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .medium
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage()
     }
 }
