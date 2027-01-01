@@ -45,13 +45,11 @@ struct CompareView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(.bottom, 8)
 
-            Divider()
             CompareInfoPanel(left: left, right: right)
-                .frame(height: 170)
-                .background(Color(nsColor: .windowBackgroundColor))
+                .frame(maxHeight: 210)
             Divider()
             controlBar
-                .frame(height: 42)
+                .frame(height: 40)
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .task {
@@ -99,7 +97,7 @@ struct CompareView: View {
                 .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 16)
-        .glass(cornerRadius: 0)
+        .background(Color(nsColor: .underPageBackgroundColor))
     }
 
     private func zoom(_ delta: Double) {
@@ -169,63 +167,155 @@ private struct CompareImagePane: View {
     }
 }
 
-/// 两侧指标与 EXIF 并排对比。
+/// 两侧指标对比表：一行一个指标，左右各一列，优者高亮。
+/// 比左右各列一份相同指标更好读——对比时要看的是"谁更好"，不是两份清单。
 private struct CompareInfoPanel: View {
     let left: ImageRecord
     let right: ImageRecord
 
-    var body: some View {
-        ScrollView(.horizontal) {
-            HStack(alignment: .top, spacing: 16) {
-                CompareMetricColumn(record: left, title: left.originalName)
-                Divider()
-                CompareMetricColumn(record: right, title: right.originalName)
-            }
-            .padding(12)
-        }
-    }
-}
-
-private struct CompareMetricColumn: View {
-    let record: ImageRecord
-    let title: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-            metric("评分", String(format: "%.1f", record.score * 100))
-            metric("客观质量", String(format: "%.1f", record.objectiveScore))
-            metric("清晰度", String(format: "%.1f", record.sharpness * 100))
-            if record.primaryFaceRect != nil {
-                metric("主体清晰度", String(format: "%.1f", record.subjectSharpness * 100))
-                metric("眼睛清晰度", String(format: "%.1f", record.eyeSharpness * 100))
-            }
-            metric("曝光", String(format: "%.2f", record.exposure))
-            metric("高光细节", String(format: "%.1f", record.highlightDetail * 100))
-            metric("暗部细节", String(format: "%.1f", record.shadowDetail * 100))
-            metric("运动模糊", String(format: "%.0f%%", record.motionBlurScore * 100))
-            metric("色彩偏移", String(format: "%.1f", record.colorShift * 100))
-            if record.faceCount > 0 {
-                metric("人脸数", "\(record.faceCount)")
-            }
-            if record.camera != nil || record.iso != nil {
-                metric("相机", record.camera ?? "—")
-                metric("ISO", record.iso.map(String.init) ?? "—")
-            }
-            if !record.redReasonText.isEmpty || !record.yellowReasonText.isEmpty {
-                metric("标记", record.redReasonText.isEmpty ? record.yellowReasonText : record.redReasonText)
-            }
-        }
-        .frame(minWidth: 200)
+    /// 一行对比项：标题、取值函数、是否越大越好。
+    private struct Row: Identifiable {
+        let id = UUID()
+        let title: String
+        let leftValue: String
+        let rightValue: String
+        /// 可比较的数值；nil 表示仅供参考（不做优劣判断）。
+        let leftNumber: Double?
+        let rightNumber: Double?
+        let higherIsBetter: Bool
     }
 
-    private func metric(_ label: String, _ value: String) -> some View {
-        HStack(spacing: 8) {
-            Text(label).foregroundStyle(.secondary).frame(width: 84, alignment: .trailing)
-            Text(value).frame(width: 70, alignment: .leading)
+    private var rows: [Row] {
+        func num(_ value: Double) -> Double { value }
+        return [
+            Row(title: "最终评分",
+                 leftValue: fmt(left.score * 100), rightValue: fmt(right.score * 100),
+                 leftNumber: num(left.score * 100), rightNumber: num(right.score * 100),
+                 higherIsBetter: true),
+            Row(title: "客观质量",
+                 leftValue: fmt(left.objectiveScore), rightValue: fmt(right.objectiveScore),
+                 leftNumber: num(left.objectiveScore), rightNumber: num(right.objectiveScore),
+                 higherIsBetter: true),
+            Row(title: "清晰度",
+                 leftValue: fmt(left.sharpness * 100), rightValue: fmt(right.sharpness * 100),
+                 leftNumber: num(left.sharpness * 100), rightNumber: num(right.sharpness * 100),
+                 higherIsBetter: true),
+            Row(title: "主体清晰度",
+                 leftValue: fmt(left.subjectSharpness * 100), rightValue: fmt(right.subjectSharpness * 100),
+                 leftNumber: num(left.subjectSharpness * 100), rightNumber: num(right.subjectSharpness * 100),
+                 higherIsBetter: true),
+            Row(title: "眼睛清晰度",
+                 leftValue: fmt(left.eyeSharpness * 100), rightValue: fmt(right.eyeSharpness * 100),
+                 leftNumber: num(left.eyeSharpness * 100), rightNumber: num(right.eyeSharpness * 100),
+                 higherIsBetter: true),
+            Row(title: "曝光质量",
+                 leftValue: fmt(left.exposure * 100), rightValue: fmt(right.exposure * 100),
+                 leftNumber: num(left.exposure * 100), rightNumber: num(right.exposure * 100),
+                 higherIsBetter: true),
+            Row(title: "高光细节",
+                 leftValue: fmt(left.highlightDetail * 100), rightValue: fmt(right.highlightDetail * 100),
+                 leftNumber: num(left.highlightDetail * 100), rightNumber: num(right.highlightDetail * 100),
+                 higherIsBetter: true),
+            Row(title: "暗部细节",
+                 leftValue: fmt(left.shadowDetail * 100), rightValue: fmt(right.shadowDetail * 100),
+                 leftNumber: num(left.shadowDetail * 100), rightNumber: num(right.shadowDetail * 100),
+                 higherIsBetter: true),
+            Row(title: "运动模糊",
+                 leftValue: fmt(left.motionBlurScore * 100) + "%",
+                 rightValue: fmt(right.motionBlurScore * 100) + "%",
+                 leftNumber: num(left.motionBlurScore * 100),
+                 rightNumber: num(right.motionBlurScore * 100),
+                 higherIsBetter: false),
+            Row(title: "色彩偏移",
+                 leftValue: fmt(left.colorShift * 100), rightValue: fmt(right.colorShift * 100),
+                 leftNumber: num(left.colorShift * 100), rightNumber: num(right.colorShift * 100),
+                 higherIsBetter: false),
+            Row(title: "人脸数",
+                 leftValue: "\(left.faceCount)", rightValue: "\(right.faceCount)",
+                 leftNumber: nil, rightNumber: nil, higherIsBetter: true),
+            Row(title: "ISO",
+                 leftValue: left.iso.map(String.init) ?? "—",
+                 rightValue: right.iso.map(String.init) ?? "—",
+                 leftNumber: nil, rightNumber: nil, higherIsBetter: false),
+            Row(title: "焦段",
+                 leftValue: focal(left), rightValue: focal(right),
+                 leftNumber: nil, rightNumber: nil, higherIsBetter: false),
+        ]
+    }
+
+    private func focal(_ record: ImageRecord) -> String {
+        guard let value = record.focalLength, value > 0 else { return "—" }
+        return "\(Int(value))mm"
+    }
+
+    private func fmt(_ value: Double) -> String {
+        String(format: "%.1f", value)
+    }
+
+    /// 优者返回 true，差者 false；平手或不可比时都返回 false。
+    private func leftWins(_ row: Row) -> Bool {
+        guard let l = row.leftNumber, let r = row.rightNumber, abs(l - r) > 0.001 else { return false }
+        return row.higherIsBetter ? l > r : l < r
+    }
+
+    private func rightWins(_ row: Row) -> Bool {
+        guard let l = row.leftNumber, let r = row.rightNumber, abs(l - r) > 0.001 else { return false }
+        return row.higherIsBetter ? r > l : r < l
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // 表头：两张照片各占一列
+            HStack(spacing: 0) {
+                Color.clear.frame(width: 108)
+                headerCell(left.originalName, isLeft: true)
+                headerCell(right.originalName, isLeft: false)
+            }
+            .padding(.vertical, 8)
+            .background(Color.primary.opacity(0.06))
+
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(rows) { row in
+                        HStack(spacing: 0) {
+                            Text(row.title)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 108, alignment: .leading)
+                            valueCell(row.leftValue, wins: leftWins(row))
+                            valueCell(row.rightValue, wins: rightWins(row))
+                        }
+                        .padding(.vertical, 4.5)
+                        .padding(.horizontal, 14)
+                        Divider().opacity(0.35)
+                    }
+                }
+            }
         }
-        .font(.caption)
+        // 不透明底：照片透上来会让文字读不清
+        .background(Color(nsColor: .underPageBackgroundColor))
+    }
+
+    private func headerCell(_ name: String, isLeft: Bool) -> some View {
+        Text(name)
+            .font(.caption.weight(.semibold))
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: .infinity, alignment: isLeft ? .leading : .leading)
+            .padding(.horizontal, 10)
+    }
+
+    private func valueCell(_ value: String, wins: Bool) -> some View {
+        Text(value)
+            .font(.caption.monospacedDigit().weight(wins ? .semibold : .regular))
+            .foregroundStyle(wins ? Color.green : Color.primary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(wins ? Color.green.opacity(0.16) : Color.clear)
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
