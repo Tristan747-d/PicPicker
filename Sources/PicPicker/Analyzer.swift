@@ -239,20 +239,16 @@ enum ImageAnalyzer {
             let backend = await BackendClient.analyze(image, name: record.originalName, isRaw: record.isRaw)
             let metrics: VisionMetrics
             if let backend, backend.faceCount >= 0 {
-                // 闭眼/断头：后端报有人脸时补跑 V8 的 Vision 地标 EAR，保住旧能力。
-                let eye: EyeAnalysis = backend.faceCount > 0
-                    ? await visionEyeMetrics(for: image)
-                    : EyeAnalysis(eyesClosed: false, ratio: nil, headCutoff: false)
+                // 后端路径补齐 V8 细节：闭眼/断头（Vision 地标 EAR）+ 显著性区域
+                // （清晰度采样窗口）。两个轻量请求，与纯 Vision 路径语义一致。
+                let (eye, salientRect) = await visionEyeAndSaliency(for: image)
                 metrics = VisionMetrics(
                     featurePrint: nil,
                     aesthetics: nil,
                     isUtility: false,
                     faceQuality: backend.faceQuality,
                     faceCount: backend.faceCount,
-                    salientRect: backend.primaryFaceRect.map { r in
-                        CGRect(x: r.x, y: 1.0 - r.y - r.height,
-                               width: r.width, height: r.height)
-                    },
+                    salientRect: salientRect,
                     primaryFaceRect: backend.primaryFaceRect.map { r in
                         CGRect(x: r.x, y: 1.0 - r.y - r.height,
                                width: r.width, height: r.height)
@@ -829,16 +825,25 @@ enum ImageAnalyzer {
         clamp(log1p(max(0, raw)) / log1p(1400))
     }
 
-    /// 后端路径专用：闭眼/断头仍复用 V8 已验证的 Vision 人脸地标 EAR（`analyzeEyes`）。
-    /// 只在后端报告有人脸时才补跑这单个请求，无人脸照片不花这笔开销；
-    /// 结果与 V8 纯 Vision 路径完全一致，避免闭眼能力回归。
-    private static func visionEyeMetrics(for image: CGImage) async -> EyeAnalysis {
+    /// 后端路径专用：补齐后端替代不了的 V8 细节——闭眼/断头（Vision 人脸地标 EAR）
+    /// 与显著性区域（清晰度采样窗口）。各只跑一个轻量请求；
+    /// 结果与 V8 纯 Vision 路径语义一致，避免能力回归。
+    private static func visionEyeAndSaliency(for image: CGImage) async -> (EyeAnalysis, CGRect?) {
         let faceRequest = DetectFaceLandmarksRequest()
+        let saliencyRequest = GenerateAttentionBasedSaliencyImageRequest()
         let handler = ImageRequestHandler(image)
-        guard let landmarks = try? await handler.perform(faceRequest) else {
-            return EyeAnalysis(eyesClosed: false, ratio: nil, headCutoff: false)
+        do {
+            let (landmarks, saliency) = try await handler.perform(faceRequest, saliencyRequest)
+            let eye = analyzeEyes(landmarks, imageSize: CGSize(width: image.width, height: image.height))
+            let salientRect = saliency.salientObjects.max { lhs, rhs in
+                let left = lhs.boundingBox.cgRect.width * lhs.boundingBox.cgRect.height * CGFloat(lhs.confidence)
+                let right = rhs.boundingBox.cgRect.width * rhs.boundingBox.cgRect.height * CGFloat(rhs.confidence)
+                return left < right
+            }?.boundingBox.cgRect
+            return (eye, salientRect)
+        } catch {
+            return (EyeAnalysis(eyesClosed: false, ratio: nil, headCutoff: false), nil)
         }
-        return analyzeEyes(landmarks, imageSize: CGSize(width: image.width, height: image.height))
     }
 
 }

@@ -44,14 +44,8 @@ class FaceAnalyzer:
         self.det_thresh = det_thresh
         self.det = _sess(os.path.join(base, "det_10g.onnx"))
         self.arc = _sess(os.path.join(base, "w600k_r50.onnx"))
-        self.landmark = _sess(os.path.join(base, "2d106det.onnx"))
-        self.genderage = _sess(os.path.join(base, "genderage.onnx"))
-        self.eye = _sess(os.path.join(MODELS, "eye_state_mobilenet.onnx"))
         self._det_in = self.det.get_inputs()[0].name
         self._arc_in = self.arc.get_inputs()[0].name
-        self._lm_in = self.landmark.get_inputs()[0].name
-        self._ga_in = self.genderage.get_inputs()[0].name
-        self._eye_in = self.eye.get_inputs()[0].name
 
     # ---------- SCRFD 检测 ----------
     def _scrfd(self, bgr, det_size=(640, 640)):
@@ -132,26 +126,6 @@ class FaceAnalyzer:
         emb = self.arc.run(None, {self._arc_in: x})[0][0]
         n = np.linalg.norm(emb)
         return emb / n if n > 0 else emb
-
-    # ---------- 106 关键点 ----------
-    def _landmarks(self, bgr, box):
-        x1, y1, x2, y2 = box
-        pad = 0.3
-        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-        w, h = x2 - x1, y2 - y1
-        s = max(w, h) * (1 + pad)
-        src = np.float32([[cx - s / 2, cy - s / 2], [cx + s / 2, cy - s / 2],
-                          [cx - s / 2, cy + s / 2], [cx + s / 2, cy + s / 2]])
-        dst = np.float32([[0, 0], [192, 0], [0, 192], [192, 192]])
-        m = cv2.getPerspectiveTransform(src, dst)
-        face = cv2.warpPerspective(bgr, m, (192, 192))
-        x = face.astype(np.float32) / 127.5 - 1.0
-        x = x[None].transpose(0, 3, 1, 2)
-        out = self.landmark.run(None, {self._lm_in: x})[0]
-        pts = out.reshape(-1, 2).astype(np.float32)
-        # 关键点在 192 裁剪空间，逆变换回原图坐标（m 是 原图->裁剪）。
-        m_inv = np.linalg.inv(m)
-        return cv2.perspectiveTransform(pts[None], m_inv)[0]
 
     def analyze(self, bgr):
         h, w = bgr.shape[:2]
