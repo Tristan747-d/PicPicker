@@ -321,7 +321,6 @@ struct ReviewView: View {
             guard event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
                   !(event.window is QLPreviewPanel) else { return event }
 
-            // 菜单里的 VLM 地址/模型名输入框获得焦点时，字母键必须交给文本框。
             if let responder = event.window?.firstResponder,
                responder is NSTextView || responder is NSTextField {
                 return event
@@ -953,27 +952,7 @@ struct GroupStrip: View {
                     .foregroundStyle(.orange)
             }
 
-            if let suggestion = group.records.compactMap(\.visionSuggestion).first {
-                Label(suggestion, systemImage: "sparkles")
-                    .font(.caption)
-                    .foregroundStyle(.cyan)
-                    .help("本地视觉模型的审阅建议；未自动修改照片状态")
-            }
-
             Spacer(minLength: 8)
-
-            Menu {
-                Toggle("审阅阶段视觉建议", isOn: $model.vlmReviewEnabled)
-                TextField("本机 VLM 地址", text: $model.vlmEndpoint)
-                TextField("模型名", text: $model.vlmModel)
-                Divider()
-                Button("为当前结果生成建议") { model.triggerVLMReview() }
-                    .disabled(model.vlmEndpoint.isEmpty)
-            } label: {
-                Label("VLM", systemImage: "sparkles")
-            }
-            .menuStyle(.borderlessButton)
-            .help("初筛仍使用原像素算法；模型只提供审阅建议")
 
             Button {
                 withAnimation(.easeInOut(duration: 0.18)) {

@@ -74,23 +74,6 @@ final class AppViewModel: ObservableObject {
             refresh()
         }
     }
-    @Published var vlmReviewEnabled: Bool = UserDefaults.standard.bool(forKey: "PicPicker.vlmReview") {
-        didSet {
-            UserDefaults.standard.set(vlmReviewEnabled, forKey: "PicPicker.vlmReview")
-        }
-    }
-    @Published var vlmEndpoint: String = UserDefaults.standard.string(forKey: "PicPicker.vlmEndpoint") ?? "" {
-        didSet {
-            UserDefaults.standard.set(vlmEndpoint, forKey: "PicPicker.vlmEndpoint")
-            model.visionAssist = VisionConfiguration.fromDefaults().map(VisionAssist.init(configuration:))
-        }
-    }
-    @Published var vlmModel: String = UserDefaults.standard.string(forKey: "PicPicker.vlmModel") ?? "default" {
-        didSet {
-            UserDefaults.standard.set(vlmModel, forKey: "PicPicker.vlmModel")
-            model.visionAssist = VisionConfiguration.fromDefaults().map(VisionAssist.init(configuration:))
-        }
-    }
     @Published var configuration: Configuration
     @Published var showInspector = true
     @Published var showApplyConfirmation = false
@@ -123,8 +106,7 @@ final class AppViewModel: ObservableObject {
             threshold: Configuration().threshold,
             autoApply: false,
             jsonOutput: false,
-            dryRun: false,
-            visionConfiguration: VisionConfiguration.fromDefaults()
+            dryRun: false
         )
         self.model = model
         self.configuration = Configuration()
@@ -209,7 +191,7 @@ final class AppViewModel: ObservableObject {
             manualKey,
             scoreKey,
             snapshot.progressNote,
-            snapshot.visionNote,
+            snapshot.analysisNote,
             snapshot.visionFallback ? "1" : "0",
             snapshot.applyReport?.failures.count.description ?? "-"
         ].joined(separator: "|")
@@ -873,26 +855,6 @@ final class AppViewModel: ObservableObject {
         model.groupingProfile.sceneAdaptation = useSceneAdaptation
         model.adjustThreshold(by: delta)
         refresh()
-    }
-
-    func triggerVLMReview() {
-        guard let assist = model.visionAssist else {
-            statusMessage = "请先填写本机 VLM 服务地址"
-            return
-        }
-        let records = snapshot.records
-        let baseGroups = snapshot.baseGroups
-        Task {
-            await assist.suggest(in: records, groups: baseGroups) { completed, total in
-                Task { @MainActor in
-                    self.statusMessage = "本地视觉建议 \(completed)/\(total)"
-                }
-            }
-            await MainActor.run {
-                self.refresh()
-                self.statusMessage = "本地视觉建议已生成；自动分组与自动最佳未被修改"
-            }
-        }
     }
 
     // MARK: - 执行

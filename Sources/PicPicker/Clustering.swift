@@ -132,11 +132,11 @@ struct SimilarityIndex {
         return distance(left, right)
     }
 
-    func groups(threshold: Double, verdicts: [Int: Bool] = [:]) -> [PhotoGroup] {
+    func groups(threshold: Double) -> [PhotoGroup] {
         guard count > 0 else { return [] }
 
         // 小规模使用预计算矩阵；大规模不建矩阵，但保留 complete-link 语义，内存更低。
-        let clusters = completeLinkClusters(threshold: threshold, verdicts: verdicts)
+        let clusters = completeLinkClusters(threshold: threshold)
 
         var rawGroups = clusters
             .filter { $0.count > 1 }
@@ -197,7 +197,7 @@ struct SimilarityIndex {
 
     /// Small and typical folders: a photo joins a group only when it is similar to
     /// every existing member. This keeps unrelated scenes from chaining together.
-    private func completeLinkClusters(threshold: Double, verdicts: [Int: Bool]) -> [[Int]] {
+    private func completeLinkClusters(threshold: Double) -> [[Int]] {
         var clusters: [[Int]] = []
 
         for index in 0..<count where records[index].signature != nil {
@@ -208,7 +208,7 @@ struct SimilarityIndex {
                 var maximumDistance = 0.0
                 var compatible = true
                 for member in members {
-                    guard isSimilar(index, member, threshold: threshold, verdicts: verdicts) else {
+                    guard isSimilar(index, member, threshold: threshold) else {
                         compatible = false
                         break
                     }
@@ -265,29 +265,6 @@ struct SimilarityIndex {
             }
         }
         return output
-    }
-
-    /// 像素比对拿不准的照片对（灰区），需要视觉模型给结论。
-    func grayBandPairs(threshold: Double) -> [(key: Int, lhs: ImageRecord, rhs: ImageRecord)] {
-        guard count > 1 else { return [] }
-        var result: [(key: Int, lhs: ImageRecord, rhs: ImageRecord)] = []
-        for lhs in 0..<count where records[lhs].signature != nil {
-            for rhs in (lhs + 1)..<count where records[rhs].signature != nil {
-                guard isCoarseCandidate(lhs, rhs) else { continue }
-                guard let left = records[lhs].signature,
-                      let right = records[rhs].signature else { continue }
-                let requirement = profile.adjustedRequirement(
-                    threshold: threshold,
-                    burstRelaxation: burstRelaxation(lhs, rhs),
-                    lhs: records[lhs],
-                    rhs: records[rhs]
-                )
-                let score = structuralScore(lhs, rhs, left: left, right: right)
-                guard needsModel(score, requirement: requirement) else { continue }
-                result.append((Self.pairKey(lhs, rhs, count: count), records[lhs], records[rhs]))
-            }
-        }
-        return result
     }
 
     /// 离线标定用：把所有候选照片对的像素特征导成 TSV。
@@ -359,19 +336,6 @@ struct SimilarityIndex {
         return abs(leftDate.timeIntervalSince(rightDate)) <= 1.0
     }
 
-    static func needsModel(_ score: StructuralScore, requirement: Double) -> Bool {
-        GroupingProfile.default.needsModel(score, requirement: requirement)
-    }
-
-    func needsModel(_ score: StructuralScore, requirement: Double) -> Bool {
-        guard !isIdenticalCopy(score) else { return false }
-        return score.luma >= requirement - profile.pair.grayTolerance
-            && score.luma <= requirement + profile.pair.confidentMargin
-            && score.edge >= requirement - 0.25
-            && score.color >= requirement - profile.pair.colorAllowance - 0.20
-            && score.local >= requirement - profile.pair.localAllowance - 0.20
-    }
-
     private func isIdenticalCopy(_ score: StructuralScore) -> Bool {
         profile.isIdentical(score)
     }
@@ -392,8 +356,7 @@ struct SimilarityIndex {
     private func isSimilar(
         _ lhs: Int,
         _ rhs: Int,
-        threshold: Double,
-        verdicts: [Int: Bool]
+        threshold: Double
     ) -> Bool {
         let left = records[lhs]
         let right = records[rhs]
@@ -423,10 +386,6 @@ struct SimilarityIndex {
         )
         if isIdenticalCopy(score) {
             return pixelVerdict
-        }
-        if let verdict = verdicts[Self.pairKey(lhs, rhs, count: count)],
-           needsModel(score, requirement: requirement) {
-            return verdict
         }
         return pixelVerdict
     }

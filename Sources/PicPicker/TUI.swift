@@ -1076,8 +1076,8 @@ enum GroupListScreen {
                     + "\(Ansi.yellow)黄标 \(summary.yellowFlagged) 张仍参选（闭眼/断头）\(Ansi.reset)"
             )
         }
-        if !snapshot.visionNote.isEmpty {
-            body.append("  \(Ansi.cyan)\(snapshot.visionNote)\(Ansi.reset)")
+        if !snapshot.analysisNote.isEmpty {
+            body.append("  \(Ansi.cyan)\(snapshot.analysisNote)\(Ansi.reset)")
         }
         let manualExcluded = snapshot.records.filter(\.isUserExcluded).count
         let manualPinned = snapshot.groups.filter { $0.winner.isUserWinner }.count

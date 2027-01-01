@@ -19,7 +19,7 @@ final class AppModel: @unchecked Sendable {
         var undoReport: UndoReport?
         var errorMessage: String?
         var progressNote: String
-        var visionNote: String
+        var analysisNote: String
         /// 人像分组这一步是否超过了 3 秒（界面据此提示 `--no-people`）。
         var peopleSlow: Bool
         var isPreview: Bool
@@ -46,7 +46,7 @@ final class AppModel: @unchecked Sendable {
     private var undoReport: UndoReport?
     private var errorMessage: String?
     private var progressNote = ""
-    private var visionNote = ""
+    private var analysisNote = ""
     /// 人像分组这一步用了多少秒；超过 3 秒时界面上会提示可以用 `--no-people` 跳过。
     private var peopleSeconds: Double = 0
     private var similarityIndex: SimilarityIndex?
@@ -66,8 +66,6 @@ final class AppModel: @unchecked Sendable {
     /// 离线标定：把候选照片对的像素特征写到这里。
     var dumpPairsPath: String?
     var groupingProfile: GroupingProfile
-    /// 本机视觉模型（OpenAI 兼容接口）；为 nil 时只用像素比对。
-    var visionAssist: VisionAssist?
     /// 人像分组；关掉后 `--no-people` 不会再花时间在这里。
     var peopleClustering: Bool
     /// 参与选片的照片少于这个数时跳过人像分组：模型冷启动的开销在小批量上摊不薄。
@@ -85,7 +83,6 @@ final class AppModel: @unchecked Sendable {
         dryRun: Bool = false,
         preferRaw: Bool = false,
         cameraBlur: Bool = true,
-        visionConfiguration: VisionConfiguration? = nil,
         dumpPairsPath: String? = nil,
         groupingProfile: GroupingProfile = .default,
         peopleClustering: Bool = true
@@ -96,7 +93,6 @@ final class AppModel: @unchecked Sendable {
         self.dryRun = dryRun
         self.preferRaw = preferRaw
         self.cameraBlur = cameraBlur
-        self.visionAssist = visionConfiguration.map(VisionAssist.init(configuration:))
         self.dumpPairsPath = dumpPairsPath
         self.groupingProfile = groupingProfile
         self.peopleClustering = peopleClustering
@@ -122,7 +118,7 @@ final class AppModel: @unchecked Sendable {
             undoReport: undoReport,
             errorMessage: errorMessage,
             progressNote: progressNote,
-            visionNote: visionNote,
+            analysisNote: analysisNote,
             peopleSlow: peopleSeconds > 3,
             isPreview: isPreview,
             reusedFromDisk: reusedFromDisk,
@@ -225,9 +221,6 @@ final class AppModel: @unchecked Sendable {
                 guard self.isCurrent(generation) else { return }
                 AnalysisCacheStore.shared.save(folder: folder, records: analyzed, force: true)
 
-                await self.reviewDocumentFlags(analyzed)
-                guard self.isCurrent(generation) else { return }
-
                 self.mutate {
                     self.stage = .grouping
                     self.progressNote = "正在计算相似度并分组…"
@@ -318,9 +311,9 @@ final class AppModel: @unchecked Sendable {
                     }
                     if let note = result.note {
                         self.mutate {
-                            self.visionNote = self.visionNote.isEmpty
+                            self.analysisNote = self.analysisNote.isEmpty
                                 ? note
-                                : "\(self.visionNote) · \(note)"
+                                : "\(self.analysisNote) · \(note)"
                         }
                     }
                 }
@@ -331,35 +324,6 @@ final class AppModel: @unchecked Sendable {
                     let header = "root\tdist\thash\tgap\tluma\tedge\tcolor\tlocal\tgrouped\ta\tb\tburst"
                     let text = ([header] + rows).joined(separator: "\n") + "\n"
                     try? text.write(toFile: dumpPath, atomically: true, encoding: .utf8)
-                }
-                let currentThreshold = self.currentThreshold
-                if let assist = self.visionAssist, assist.configuration.verifiesPairs {
-                    let pending = index.grayBandPairs(threshold: currentThreshold)
-                    if !pending.isEmpty {
-                        let pairs = pending.map {
-                            VisionPair(key: $0.key, lhs: $0.lhs, rhs: $0.rhs)
-                        }
-                        self.mutate {
-                            self.progressNote = "视觉模型复核 \(pairs.count) 对拿不准的照片…"
-                        }
-                        let outcome = await assist.verify(pairs: pairs) { done, total in
-                            self.mutate {
-                                self.progressNote = "视觉模型复核 \(done)/\(total) 对照片…"
-                            }
-                        }
-                        let note = Self.visionNoteText(outcome, endpoint: assist.endpointDescription)
-                        self.mutate {
-                            self.visionNote = self.visionNote.isEmpty
-                                ? note
-                                : "\(self.visionNote) · \(note)"
-                        }
-                        if !outcome.verdicts.isEmpty {
-                            grouped = index.groups(
-                                threshold: currentThreshold,
-                                verdicts: outcome.verdicts
-                            )
-                        }
-                    }
                 }
                 let companions = self.makeCompanions(
                     for: ordered,
@@ -413,14 +377,6 @@ final class AppModel: @unchecked Sendable {
 
                 if self.autoApply {
                     self.beginApply(preview: false)
-                }
-                if let remote = self.visionAssist, remote.configuration.reviewsAtReview {
-                    let base = self.mutateReturning { (self.records, self.refine(groups: self.baseGroups)) }
-                    _ = await remote.suggest(in: base.0, groups: base.1) { completed, total in
-                        self.mutate {
-                            self.visionNote = "本地视觉建议 \(completed)/\(total)…"
-                        }
-                    }
                 }
             } catch {
                 // 旧任务失败时也要释放自己持有的活动断言，否则会一直阻止 App Nap。
@@ -838,7 +794,7 @@ final class AppModel: @unchecked Sendable {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONEncoder().encode(persistedSessions).write(to: url, options: .atomic)
         } catch {
-            visionNote = "人工审阅状态保存失败：\(error.localizedDescription)"
+            analysisNote = "人工审阅状态保存失败：\(error.localizedDescription)"
         }
     }
 
@@ -952,53 +908,6 @@ final class AppModel: @unchecked Sendable {
             self.endedAt = Date()
             self.progressNote = ""
         }
-    }
-
-    /// 用视觉模型复核“文档/截图”红标；只有模型确认是屏幕/文档的才保留红标。
-    private func reviewDocumentFlags(_ analyzed: [ImageRecord]) async {
-        guard let assist = visionAssist else { return }
-        let flagged = analyzed.filter { record in
-            record.redReasons.contains { $0.hasPrefix("文档/截图") }
-        }
-        guard !flagged.isEmpty else { return }
-
-        self.mutate {
-            self.progressNote = "视觉模型复核 \(flagged.count) 张文档/截图判定…"
-        }
-        let review = await assist.reviewDocumentFlags(flagged) { done, total in
-            self.mutate {
-                self.progressNote = "视觉模型复核文档判定 \(done)/\(total)…"
-            }
-        }
-        self.mutate {
-            var cleared = 0
-            for record in flagged where review.realScene.contains(ObjectIdentifier(record)) {
-                record.redReasons.removeAll { $0.hasPrefix("文档/截图") }
-                record.isDocument = false
-                cleared += 1
-            }
-            var text = "文档/截图复核：撤销 \(cleared) 张、保留 \(review.confirmed) 张"
-            if review.failed > 0 {
-                text += "、\(review.failed) 张无响应"
-            }
-            self.visionNote = text
-        }
-    }
-
-    private static func visionNoteText(_ outcome: VisionOutcome, endpoint: String) -> String {
-        let confirmed = outcome.verdicts.values.filter { $0 }.count
-        let rejected = outcome.verdicts.count - confirmed
-        var text = "视觉模型复核 \(outcome.attempted) 对：确认 \(confirmed)、否决 \(rejected)"
-        if outcome.uncertain > 0 {
-            text += "、\(outcome.uncertain) 对结论不一致（按像素判定）"
-        }
-        if outcome.failed > 0 {
-            text += "、\(outcome.failed) 对无响应（检查 \(endpoint)）"
-        }
-        if outcome.truncated {
-            text += "，已达调用上限"
-        }
-        return text
     }
 
     private var currentThreshold: Double {

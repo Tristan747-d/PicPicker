@@ -148,8 +148,10 @@ class FaceAnalyzer:
         x = face.astype(np.float32) / 127.5 - 1.0
         x = x[None].transpose(0, 3, 1, 2)
         out = self.landmark.run(None, {self._lm_in: x})[0]
-        pts = out.reshape(-1, 2)
-        return cv2.perspectiveTransform(pts[None].astype(np.float32), m)[0]
+        pts = out.reshape(-1, 2).astype(np.float32)
+        # 关键点在 192 裁剪空间，逆变换回原图坐标（m 是 原图->裁剪）。
+        m_inv = np.linalg.inv(m)
+        return cv2.perspectiveTransform(pts[None], m_inv)[0]
 
     def analyze(self, bgr):
         h, w = bgr.shape[:2]

@@ -239,6 +239,10 @@ enum ImageAnalyzer {
             let backend = await BackendClient.analyze(image, name: record.originalName, isRaw: record.isRaw)
             let metrics: VisionMetrics
             if let backend, backend.faceCount >= 0 {
+                // 闭眼/断头：后端报有人脸时补跑 V8 的 Vision 地标 EAR，保住旧能力。
+                let eye: EyeAnalysis = backend.faceCount > 0
+                    ? await visionEyeMetrics(for: image)
+                    : EyeAnalysis(eyesClosed: false, ratio: nil, headCutoff: false)
                 metrics = VisionMetrics(
                     featurePrint: nil,
                     aesthetics: nil,
@@ -253,46 +257,19 @@ enum ImageAnalyzer {
                         CGRect(x: r.x, y: 1.0 - r.y - r.height,
                                width: r.width, height: r.height)
                     },
-                    eyesClosed: backend.eyesClosed,
-                    eyeRatio: nil,
-                    headCutoff: backend.headCutoff,
+                    eyesClosed: eye.eyesClosed,
+                    eyeRatio: eye.ratio,
+                    headCutoff: eye.headCutoff,
                     isDocument: false,
                     horizonAngle: nil,
                     smudgeConfidence: nil,
                     documentTextArea: nil,
                     scene: .unknown
                 )
-                record.dHash = backend.dHash
-                record.meanLuma = backend.meanLuma
-                record.sharpnessRaw = backend.sharpnessRaw
-                record.luminanceStd = backend.exposure.standardDeviation
-                record.clippedFraction = backend.exposure.clippedFraction
-                record.shadowClippedFraction = backend.exposure.shadowClippedFraction
-                record.highlightClippedFraction = backend.exposure.highlightClippedFraction
-                record.exposure = backend.exposure.score
-                record.whiteClippedFraction = backend.tone.whiteFraction
-                record.blackClippedFraction = backend.tone.blackFraction
-                record.isDeadWhite = backend.tone.isDeadWhite
-                record.isDeadBlack = backend.tone.isDeadBlack
-                record.highlightRecoverable = backend.tone.highlightRecoverable
-                record.shadowRecoverable = backend.tone.shadowRecoverable
-                record.saturation = backend.color.saturation
-                record.colorfulness = backend.color.colorfulness
-                record.colorCast = backend.color.cast
-                record.redClippedFraction = backend.color.redClippedFraction
-                record.greenClippedFraction = backend.color.greenClippedFraction
-                record.blueClippedFraction = backend.color.blueClippedFraction
-                record.noiseEstimate = backend.noiseEstimate
-                if let thumb = backend.thumbnail {
-                    record.signature = ThumbnailSignature(
-                        luma: thumb.luma, edge: thumb.edge, coarse: thumb.coarse
-                    )
-                }
-                if let cs = backend.colorSignatureData {
-                    record.colorSignature = ColorSignature(
-                        red: cs.red, green: cs.green, blue: cs.blue
-                    )
-                }
+                // 像素指标（清晰度/曝光/色调/色彩/噪声/dHash/签名）仍由 Swift 在
+                // 2048px 原图上用 vImage/Accelerate 计算——与 V8.0.2 完全一致。
+                // 后端只替代慢的 Apple Vision 视觉层；448px 缩图会让拉普拉斯方差
+                // 等分辨率敏感指标失真，不能用于选优评分。
                 record.backendAnalyzed = true
             } else {
                 metrics = await visionMetrics(for: image)
@@ -343,82 +320,60 @@ enum ImageAnalyzer {
                 record.redReasons.append("地平倾斜 \(Int(angle.rounded()))°")
             }
 
-            let useBackendMetrics = record.backendAnalyzed
-            if useBackendMetrics {
-                // 后端已算完曝光/色调/清晰度/色彩/噪声/签名，这里只补红黄标与评分。
-                if record.meanLuma >= Preprocess.extremeOverexposureLuma,
-                   record.highlightClippedFraction >= Preprocess.extremeExposureClipped {
-                    record.redReasons.append("极端过曝")
-                }
-                if record.meanLuma <= Preprocess.extremeUnderexposureLuma,
-                   record.shadowClippedFraction >= Preprocess.extremeExposureClipped {
-                    record.redReasons.append("极端欠曝")
-                }
-                if record.isDeadWhite {
-                    record.redReasons.append(
-                        "死白 \(Int((record.whiteClippedFraction * 100).rounded()))%"
-                    )
-                }
-                if record.isDeadBlack {
-                    record.redReasons.append(
-                        "死黑 \(Int((record.blackClippedFraction * 100).rounded()))%"
-                    )
-                }
-                record.sharpness = normalizeSharpness(record.sharpnessRaw)
-            } else {
-                let exposure = gray.exposureMetrics()
-                record.meanLuma = exposure.mean
-                record.luminanceStd = exposure.standardDeviation
-                record.clippedFraction = exposure.clippedFraction
-                record.shadowClippedFraction = exposure.shadowClipped
-                record.highlightClippedFraction = exposure.highlightClipped
-                record.exposure = exposure.score
+            // 像素指标一律在 2048px 原图上由 Swift 计算（vImage/Accelerate），
+            // 无论走后端还是 Vision，与 V8.0.2 数值完全一致。
+            let exposure = gray.exposureMetrics()
+            record.meanLuma = exposure.mean
+            record.luminanceStd = exposure.standardDeviation
+            record.clippedFraction = exposure.clippedFraction
+            record.shadowClippedFraction = exposure.shadowClipped
+            record.highlightClippedFraction = exposure.highlightClipped
+            record.exposure = exposure.score
 
-                if exposure.mean >= Preprocess.extremeOverexposureLuma,
-                   exposure.highlightClipped >= Preprocess.extremeExposureClipped {
-                    record.redReasons.append("极端过曝")
-                }
-                if exposure.mean <= Preprocess.extremeUnderexposureLuma,
-                   exposure.shadowClipped >= Preprocess.extremeExposureClipped {
-                    record.redReasons.append("极端欠曝")
-                }
-
-                let tone = ToneAnalyzer.analyze(url: url, isRaw: record.isRaw, image: image)
-                record.whiteClippedFraction = tone.whiteFraction
-                record.blackClippedFraction = tone.blackFraction
-                record.isDeadWhite = tone.isDeadWhite
-                record.isDeadBlack = tone.isDeadBlack
-                record.highlightRecoverable = tone.highlightRecoverable
-                record.shadowRecoverable = tone.shadowRecoverable
-                if tone.isDeadWhite {
-                    record.redReasons.append(
-                        "死白 \(Int((tone.whiteFraction * 100).rounded()))%"
-                    )
-                }
-                if tone.isDeadBlack {
-                    record.redReasons.append(
-                        "死黑 \(Int((tone.blackFraction * 100).rounded()))%"
-                    )
-                }
-
-                let salientRect = metrics.salientRect.flatMap {
-                    gray.expandedPixelRect(fromNormalized: $0, padding: 0.18)
-                }
-                let sharpness = gray.sharpness(in: salientRect)
-                record.sharpnessRaw = sharpness
-                record.sharpness = normalizeSharpness(sharpness)
-                let color = GrayImage.colorMetrics(from: image)
-                record.saturation = color.saturation
-                record.colorfulness = color.colorfulness
-                record.colorCast = color.cast
-                record.redClippedFraction = color.redClipped
-                record.greenClippedFraction = color.greenClipped
-                record.blueClippedFraction = color.blueClipped
-                record.noiseEstimate = gray.noiseEstimate()
-                record.dHash = gray.dHash()
-                record.signature = gray.thumbnailSignature()
-                record.colorSignature = ColorSignature(cgImage: image)
+            if exposure.mean >= Preprocess.extremeOverexposureLuma,
+               exposure.highlightClipped >= Preprocess.extremeExposureClipped {
+                record.redReasons.append("极端过曝")
             }
+            if exposure.mean <= Preprocess.extremeUnderexposureLuma,
+               exposure.shadowClipped >= Preprocess.extremeExposureClipped {
+                record.redReasons.append("极端欠曝")
+            }
+
+            let tone = ToneAnalyzer.analyze(url: url, isRaw: record.isRaw, image: image)
+            record.whiteClippedFraction = tone.whiteFraction
+            record.blackClippedFraction = tone.blackFraction
+            record.isDeadWhite = tone.isDeadWhite
+            record.isDeadBlack = tone.isDeadBlack
+            record.highlightRecoverable = tone.highlightRecoverable
+            record.shadowRecoverable = tone.shadowRecoverable
+            if tone.isDeadWhite {
+                record.redReasons.append(
+                    "死白 \(Int((tone.whiteFraction * 100).rounded()))%"
+                )
+            }
+            if tone.isDeadBlack {
+                record.redReasons.append(
+                    "死黑 \(Int((tone.blackFraction * 100).rounded()))%"
+                )
+            }
+
+            let salientRect = metrics.salientRect.flatMap {
+                gray.expandedPixelRect(fromNormalized: $0, padding: 0.18)
+            }
+            let sharpness = gray.sharpness(in: salientRect)
+            record.sharpnessRaw = sharpness
+            record.sharpness = normalizeSharpness(sharpness)
+            let color = GrayImage.colorMetrics(from: image)
+            record.saturation = color.saturation
+            record.colorfulness = color.colorfulness
+            record.colorCast = color.cast
+            record.redClippedFraction = color.redClipped
+            record.greenClippedFraction = color.greenClipped
+            record.blueClippedFraction = color.blueClipped
+            record.noiseEstimate = gray.noiseEstimate()
+            record.dHash = gray.dHash()
+            record.signature = gray.thumbnailSignature()
+            record.colorSignature = ColorSignature(cgImage: image)
             record.actionScore = ActionMeter.score(sharpness: record.sharpness, record: record)
             record.composition = CompositionAnalyzer.advice(for: record)
             record.scene = SceneClassifier.apply(
@@ -872,6 +827,18 @@ enum ImageAnalyzer {
 
     private static func normalizeSharpness(_ raw: Double) -> Double {
         clamp(log1p(max(0, raw)) / log1p(1400))
+    }
+
+    /// 后端路径专用：闭眼/断头仍复用 V8 已验证的 Vision 人脸地标 EAR（`analyzeEyes`）。
+    /// 只在后端报告有人脸时才补跑这单个请求，无人脸照片不花这笔开销；
+    /// 结果与 V8 纯 Vision 路径完全一致，避免闭眼能力回归。
+    private static func visionEyeMetrics(for image: CGImage) async -> EyeAnalysis {
+        let faceRequest = DetectFaceLandmarksRequest()
+        let handler = ImageRequestHandler(image)
+        guard let landmarks = try? await handler.perform(faceRequest) else {
+            return EyeAnalysis(eyesClosed: false, ratio: nil, headCutoff: false)
+        }
+        return analyzeEyes(landmarks, imageSize: CGSize(width: image.width, height: image.height))
     }
 
 }

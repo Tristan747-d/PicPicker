@@ -80,6 +80,10 @@ ImageAnalyzer.skipsExtraMetrics = options.noPeople
 if options.backend {
     BackendClient.enabled = true
 }
+// `--no-backend` 强制走 Apple Vision（回归/排障）。
+if options.noBackend {
+    BackendClient.enabled = false
+}
 BackendClient.endpoint = options.backendEndpoint
 
 if options.showHelp {
@@ -115,14 +119,6 @@ let model = AppModel(
     dryRun: options.dryRun || options.exportXMP || options.statistics,
     preferRaw: options.preferRaw,
     cameraBlur: !options.globalBlur,
-    visionConfiguration: options.vlmEndpoint.map {
-        VisionConfiguration(
-            endpoint: $0,
-            model: options.vlmModel,
-            verifiesPairs: options.vlmPairs,
-            reviewsAtReview: options.vlmReview
-        )
-    },
     dumpPairsPath: options.dumpPairsPath,
     groupingProfile: GroupingProfile.load(path: options.profilePath),
     peopleClustering: !options.noPeople

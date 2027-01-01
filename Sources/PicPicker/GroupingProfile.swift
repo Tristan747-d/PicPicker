@@ -176,16 +176,6 @@ struct GroupingProfile: Codable, Sendable {
         return base
     }
 
-    /// 像素分数是否落在需要模型/人工复核的灰区。
-    func needsModel(_ score: StructuralScore, requirement: Double) -> Bool {
-        guard !isIdentical(score) else {
-            return false
-        }
-        return score.luma >= requirement - pair.grayTolerance
-            && score.luma <= requirement + pair.confidentMargin
-            && score.edge >= requirement - 0.25
-    }
-
     func isIdentical(_ score: StructuralScore) -> Bool {
         score.luma >= pair.identicalLuma
             && score.edge >= pair.identicalEdge

@@ -27,10 +27,6 @@ struct Options {
     var isoLimit: Int = 16_000
     var blurRatio: Double = 0.50
     var eyeRatio: Double = 0.20
-    var vlmEndpoint: URL?
-    var vlmModel: String = "default"
-    var vlmPairs: Bool = false
-    var vlmReview: Bool = false
     var dumpPairsPath: String?
     var profilePath: String?
     var videoPath: String?
@@ -41,6 +37,8 @@ struct Options {
     var noPeople = false
     /// V10：启用本地视觉加速后端（SCRFD + ArcFace + phash，ONNX CoreML EP）。
     var backend = false
+    /// 强制走 Apple Vision，禁用后端加速（回归测试/排障用）。
+    var noBackend = false
     /// 后端地址，默认 http://127.0.0.1:8791。
     var backendEndpoint: String = BackendClient.defaultEndpoint
     var showHelp: Bool = false
@@ -67,10 +65,6 @@ struct Options {
       --undo              撤销本文件夹上一次重命名
       --prefer-raw        同名的 RAW+JPG 只分析 RAW，JPG 跟随 RAW 一起改名
       --global-blur       关闭按机型的虚焦校准，改用全批中位数
-      --vlm <地址>        用本机视觉模型复核拿不准的照片对，例如 http://127.0.0.1:8080/v1
-      --vlm-model <名称>  视觉模型的模型名，默认 default
-      --vlm-pairs         额外让视觉模型复核“拿不准的重复候选”（较慢）
-      --vlm-review        初筛后用本机视觉模型给组内审阅建议（不改变自动分组）
       --dump-pairs <文件> 导出候选照片对的像素特征（离线标定用，不改文件）
       --profile <文件>    使用指定的分组参数 JSON（默认 ~/.config/picpicker/grouping.json）
       --video <路径>      逐帧分析视频（Vision VideoProcessor），挑封面帧；只读，不动文件
@@ -80,6 +74,7 @@ struct Options {
       --gui               打开图形界面（Finder 双击 .app 时自动使用）
       --no-people         轻量模式：跳过人像分组、文档文字识别与镜片污渍检测
       --backend           V10：启用本地视觉加速后端（SCRFD+ArcFace+phash，ONNX CoreML EP）
+      --no-backend        强制走 Apple Vision，禁用后端加速（回归测试/排障用）
       --backend-endpoint <地址>  后端地址，默认 http://127.0.0.1:8791
       --clear-cache       清空当前文件夹的分析缓存与项目记录
       --export-xmp        分析后为照片写入 XMP sidecar（星级/颜色标签），不改原图
@@ -137,21 +132,6 @@ struct Options {
                 options.preferRaw = true
             case "--global-blur":
                 options.globalBlur = true
-            case "--vlm":
-                if let value = nextValue(arg) {
-                    options.vlmEndpoint = VisionAssist.normalizeEndpoint(value)
-                    if options.vlmEndpoint == nil {
-                        FileHandle.standardError.write(Data("无效的 --vlm 地址: \(value)\n".utf8))
-                    }
-                }
-            case "--vlm-model":
-                if let value = nextValue(arg), !value.isEmpty {
-                    options.vlmModel = value
-                }
-            case "--vlm-pairs":
-                options.vlmPairs = true
-            case "--vlm-review":
-                options.vlmReview = true
             case "--dump-pairs":
                 if let value = nextValue(arg) {
                     options.dumpPairsPath = (value as NSString).expandingTildeInPath
@@ -178,6 +158,8 @@ struct Options {
                 options.noPeople = true
             case "--backend":
                 options.backend = true
+            case "--no-backend":
+                options.noBackend = true
             case "--backend-endpoint":
                 if let value = nextValue(arg) {
                     options.backendEndpoint = value
@@ -313,8 +295,6 @@ final class ImageRecord: @unchecked Sendable {
     var isUserWinner = false
     /// 人工星级 0…5；0 表示未评星。星级不参与自动分组和选优。
     var rating = 0
-    /// 本地视觉模型在审阅阶段给出的组内建议；只供手动采纳，不参与初筛分组。
-    var visionSuggestion: String?
     /// 同名的另一个文件（异目录或异格式），用于提示跨目录/RAW-JPG 关联。
     var relatedFileName: String?
     var error: String?
