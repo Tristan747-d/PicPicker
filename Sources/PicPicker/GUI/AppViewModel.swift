@@ -33,6 +33,8 @@ struct ReviewFilter: Equatable, Codable {
     var maxClosedEyes: Int?
     /// 每组保留最佳时按最佳分筛选（只显示各组最佳）。
     var onlyGroupBest: Bool = false
+    /// V11：只看某个人物（ArcFace 跨照片身份号）；nil 表示不按人物过滤。
+    var personID: Int?
 
     /// 该条件是否全部为默认（无筛选）。
     var isEmpty: Bool {
@@ -45,6 +47,7 @@ struct ReviewFilter: Equatable, Codable {
             && minEyeSharpness == nil
             && maxClosedEyes == nil
             && !onlyGroupBest
+            && personID == nil
     }
 
     /// 生成方案名（按条件给出可读名）。
@@ -56,6 +59,7 @@ struct ReviewFilter: Equatable, Codable {
         if let eye = minEyeSharpness { parts.append("眼睛清晰度≥\(Int(eye * 100))") }
         if let closed = maxClosedEyes { parts.append(closed == 0 ? "无闭眼" : "闭眼≤\(closed)") }
         if onlyGroupBest { parts.append("各组最佳") }
+        if let person = personID { parts.append("人物 #\(person)") }
         if let scene { parts.append("场景：\(scene.displayName)") }
         if minRating > 0 { parts.append("星级≥\(minRating)") }
         if onlyUnrated { parts.append("未评星") }
@@ -99,6 +103,7 @@ struct ReviewFilter: Equatable, Codable {
             guard let group, group.id != 0, !group.isReviewBatch,
                   record === group.winner else { return false }
         }
+        if let person = filter.personID, record.personID != person { return false }
         return true
     }
 }
@@ -432,6 +437,18 @@ final class AppViewModel: ObservableObject {
         if let auto = preferences.autoAdvanceEnabled {
             autoAdvanceEnabled = auto
         }
+    }
+
+    /// V11 人物集合：身份号 + 该人物在整批里的照片数（按照片数降序）。
+    struct PersonCollection: Identifiable {
+        let id: Int
+        let photoCount: Int
+    }
+
+    var personCollections: [PersonCollection] {
+        snapshot.personPhotoCounts
+            .map { PersonCollection(id: $0.key, photoCount: $0.value) }
+            .sorted { ($0.photoCount, -$0.id) > ($1.photoCount, -$1.id) }
     }
 
     // MARK: - 审阅操作

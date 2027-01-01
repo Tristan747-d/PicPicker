@@ -27,6 +27,8 @@ final class AppModel: @unchecked Sendable {
         var reusedFromDisk: Int
         /// 本次扫描是否回退到 Apple Vision（后端不可用/失败）。
         var visionFallback: Bool
+        /// 人物身份统计：身份号 → 该人物在整批里的照片数（V11 ArcFace 聚类）。
+        var personPhotoCounts: [Int: Int]
     }
 
     private let lock = NSLock()
@@ -49,6 +51,8 @@ final class AppModel: @unchecked Sendable {
     private var analysisNote = ""
     /// 人像分组这一步用了多少秒；超过 3 秒时界面上会提示可以用 `--no-people` 跳过。
     private var peopleSeconds: Double = 0
+    /// V11 人物身份：身份号 → 照片数（ArcFace 跨照片聚类结果）。
+    private var personPhotoCounts: [Int: Int] = [:]
     private var similarityIndex: SimilarityIndex?
     private var recomputeGeneration = 0
     /// 每次 start / cancel 递增；旧的 detached 分析任务靠它自行退出。
@@ -122,7 +126,8 @@ final class AppModel: @unchecked Sendable {
             peopleSlow: peopleSeconds > 3,
             isPreview: isPreview,
             reusedFromDisk: reusedFromDisk,
-            visionFallback: BackendClient.usedVisionFallback
+            visionFallback: BackendClient.usedVisionFallback,
+            personPhotoCounts: personPhotoCounts
         )
     }
 
@@ -323,6 +328,9 @@ final class AppModel: @unchecked Sendable {
                 if pickable.contains(where: { $0.faceEmbedding != nil }) {
                     let (byPerson, outcome) = IdentityClusterer.cluster(records: pickable)
                     identityOutcome = outcome
+                    self.mutate {
+                        self.personPhotoCounts = outcome.photoCountByPerson
+                    }
                     for record in pickable {
                         if let person = byPerson[ObjectIdentifier(record)] {
                             record.personID = person

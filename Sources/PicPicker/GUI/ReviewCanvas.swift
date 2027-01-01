@@ -119,6 +119,20 @@ struct OverviewGrid: View {
                 Toggle("各组最佳", isOn: $model.filter.onlyGroupBest)
                     .toggleStyle(.checkbox).font(.caption)
 
+                // V11 人物集合：按 ArcFace 跨照片身份筛选，括号内是该人物照片数。
+                if !model.personCollections.isEmpty {
+                    Picker("人物", selection: Binding(
+                        get: { model.filter.personID ?? 0 },
+                        set: { model.filter.personID = $0 > 0 ? $0 : nil }
+                    )) {
+                        Text("全部人物").tag(0)
+                        ForEach(model.personCollections, id: \.id) { person in
+                            Text("人物 #\(person.id) (\(person.photoCount))").tag(person.id)
+                        }
+                    }
+                    .labelsHidden().pickerStyle(.menu).frame(width: 130)
+                }
+
                 Text("\(model.overviewRecords.count) 张")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
