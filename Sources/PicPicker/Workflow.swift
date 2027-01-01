@@ -315,16 +315,26 @@ extension StatisticsExport.Bucket {
 enum StatisticsBuilder {
     static func build(records: [ImageRecord], groups: [PhotoGroup]) -> StatisticsSnapshot {
         let usable = records.filter { !$0.isCompanion && $0.isAnalyzed }
+        // 自动最佳（用于「自动/人工一致率」）。
         let bestIDs = Set(groups.filter { $0.id != 0 && !$0.isReviewBatch }
             .map { ObjectIdentifier($0.recommendedWinner ?? $0.winner) })
-        let kept = usable.filter {
-            bestIDs.contains(ObjectIdentifier($0)) || $0.isUserWinner || $0.isUserKept
+
+        // V12：统计口径改为「排除」——实际流程是按 X 排除废片，而不是逐张按 P 挑好片。
+        // 保留率 = 100% - 排除率；被排除的包括人工排除、红黄标与虚焦（它们都会被清走）。
+        func isExcludedPhoto(_ record: ImageRecord) -> Bool {
+            record.isUserExcluded
+                || record.isExcludedFromPicking
+                || record.isDeadWhite
+                || record.isDeadBlack
+                || record.isBlurry
+                || record.hasYellowFlag
         }
-        let keptIDs = Set(kept.map(ObjectIdentifier.init))
+        let excludedIDs = Set(usable.filter(isExcludedPhoto).map(ObjectIdentifier.init))
 
         func bucket(_ name: String, _ members: [ImageRecord]) -> StatisticsSnapshot.Bucket {
-            let keptCount = members.filter { keptIDs.contains(ObjectIdentifier($0)) }.count
-            return StatisticsSnapshot.Bucket(name: name, total: members.count, kept: keptCount)
+            let excludedCount = members.filter { excludedIDs.contains(ObjectIdentifier($0)) }.count
+            // kept 字段保留语义位置，这里存「未排除数」，即保留率分子。
+            return StatisticsSnapshot.Bucket(name: name, total: members.count, kept: members.count - excludedCount)
         }
 
         func buckets(_ key: (ImageRecord) -> String?, minimum: Int = 1) -> [StatisticsSnapshot.Bucket] {
@@ -369,7 +379,7 @@ enum StatisticsBuilder {
 
         return StatisticsSnapshot(
             total: usable.count,
-            kept: kept.count,
+            kept: usable.count - excludedIDs.count,
             duplicates: groups.filter { $0.id != 0 && !$0.isReviewBatch }
                 .reduce(0) { $0 + max(0, $1.records.count - 1) },
             reviewed: usable.filter { $0.isUserExcluded || $0.isUserKept || $0.isUserWinner || $0.rating > 0 }.count,

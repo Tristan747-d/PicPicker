@@ -67,7 +67,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>Picpicker选片</string>
-    <key>CFBundleDisplayName</key><string>Picpicker选片 V8.0</string>
+    <key>CFBundleDisplayName</key><string>Picpicker选片 V$VERSION</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
     <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>

@@ -28,7 +28,8 @@ private struct VisionMetrics {
     let eyesClosed: Bool
     let eyeRatio: Double?
     let headCutoff: Bool
-    /// 眼睛区域像素矩形（Vision 坐标），用于眼睛清晰度。
+    /// 眼睛区域像素矩形，用于眼睛清晰度。后端路径用 SCRFD 5 点地标推出，
+    /// 不受 Vision 姿态门控影响；纯 Vision 路径用地标 EAR 推出。
     let eyeRect: CGRect?
     let isDocument: Bool
     let horizonAngle: Double?
@@ -251,14 +252,16 @@ enum ImageAnalyzer {
                     faceQuality: backend.faceQuality,
                     faceCount: backend.faceCount,
                     salientRect: salientRect,
+                    // 后端已按 Vision 约定返回归一化矩形（左下原点 + 宽高），直接用。
                     primaryFaceRect: backend.primaryFaceRect.map { r in
-                        CGRect(x: r.x, y: 1.0 - r.y - r.height,
-                               width: r.width, height: r.height)
+                        CGRect(x: r.x, y: r.y, width: r.width, height: r.height)
                     },
                     eyesClosed: eye.eyesClosed,
                     eyeRatio: eye.ratio,
                     headCutoff: eye.headCutoff,
-                    eyeRect: eye.eyeRect,
+                    // 后端的 SCRFD 5 点地标更稳：Vision 的 EAR 判定会因 yaw/roll
+                    // 超限整张跳过，导致眼睛清晰度恒为 0。
+                    eyeRect: backend.eyeRect ?? eye.eyeRect,
                     isDocument: false,
                     horizonAngle: nil,
                     smudgeConfidence: nil,

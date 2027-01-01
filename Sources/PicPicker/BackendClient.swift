@@ -46,6 +46,8 @@ enum BackendClient {
         var meanLuma = 0.5
         var sharpnessRaw = 0.0
         var embedding: [Float]?
+        /// 人脸眼睛区域（像素坐标，来自 SCRFD 5 点地标）。
+        var eyeRect: CGRect?
         // V8.0.2 像素层指标的下放结果：后端一次算完，Swift 直接复用。
         struct Exposure {
             var mean = 0.5
@@ -353,6 +355,9 @@ enum BackendClient {
         }
         if let emb = json["embedding"] as? [Double] {
             r.embedding = emb.map(Float.init)
+        }
+        if let rect = json["eyeRect"] as? [Double], rect.count == 4 {
+            r.eyeRect = CGRect(x: rect[0], y: rect[1], width: rect[2], height: rect[3])
         }
         return r
     }

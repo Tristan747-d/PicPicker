@@ -18,6 +18,14 @@ struct CachedImageAnalysis: Codable, Sendable {
     var isUtility = false
     var sharpness = 0.0
     var sharpnessRaw = 0.0
+    /// V11 摄影专项指标：主体/眼睛清晰度、运动模糊、高光/暗部细节、色彩偏移。
+    var subjectSharpness = 0.0
+    var subjectSharpnessRaw = 0.0
+    var eyeSharpness = 0.0
+    var motionBlurScore = 0.0
+    var highlightDetail = 0.5
+    var shadowDetail = 0.5
+    var colorShift = 0.0
     var exposure = 0.5
     var meanLuma = 0.5
     var luminanceStd = 0.0
@@ -99,6 +107,13 @@ extension ImageRecord {
             isUtility: isUtility,
             sharpness: sharpness,
             sharpnessRaw: sharpnessRaw,
+            subjectSharpness: subjectSharpness,
+            subjectSharpnessRaw: subjectSharpnessRaw,
+            eyeSharpness: eyeSharpness,
+            motionBlurScore: motionBlurScore,
+            highlightDetail: highlightDetail,
+            shadowDetail: shadowDetail,
+            colorShift: colorShift,
             exposure: exposure,
             meanLuma: meanLuma,
             luminanceStd: luminanceStd,
@@ -169,6 +184,13 @@ extension ImageRecord {
         isUtility = cached.isUtility
         sharpness = cached.sharpness
         sharpnessRaw = cached.sharpnessRaw
+        subjectSharpness = cached.subjectSharpness
+        subjectSharpnessRaw = cached.subjectSharpnessRaw
+        eyeSharpness = cached.eyeSharpness
+        motionBlurScore = cached.motionBlurScore
+        highlightDetail = cached.highlightDetail
+        shadowDetail = cached.shadowDetail
+        colorShift = cached.colorShift
         exposure = cached.exposure
         meanLuma = cached.meanLuma
         luminanceStd = cached.luminanceStd
@@ -260,7 +282,7 @@ final class AnalysisCacheStore {
     static let shared = AnalysisCacheStore()
 
     /// 判定逻辑变化时必须递增；否则旧缓存会绕过新规则。
-    static let schemaVersion = 5
+    static let schemaVersion = 6
 
     private struct Payload: Codable {
         var version = AnalysisCacheStore.schemaVersion

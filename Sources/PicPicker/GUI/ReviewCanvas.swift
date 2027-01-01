@@ -639,6 +639,13 @@ struct ReviewTile: View {
             }
             .frame(width: thumbnailWidth, height: thumbnailHeight)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            // V12：算法关注区域直接画在照片上——绿框主体/人脸、黄框建议裁切。
+            // 只在悬停时显示，跟着当前照片走，不用再点按钮弹缩略图。
+            .overlay {
+                if isHovering {
+                    AlgorithmRegionOverlay(record: record)
+                }
+            }
             .overlay {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(
@@ -854,6 +861,99 @@ struct TileStatus {
             outlineColor = .secondary.opacity(0.35)
             outlineWidth = 1
             outlineDash = []
+        }
+    }
+}
+
+/// 算法关注区域覆盖层：直接画在审阅图格的照片上。
+/// 绿框 = 主体/人脸（算法判定的主体区域），黄框 = 建议裁切。
+///
+/// 坐标换算必须与照片的实际显示方式一致：图格用 `scaledToFill` 铺满
+/// `thumbnailWidth × thumbnailHeight`，照片按 cover 方式裁切，因此归一化坐标
+/// 要按 cover 的可见区间换算，并且框必须夹在可见区域内，不能溢出图格。
+struct AlgorithmRegionOverlay: View {
+    let record: ImageRecord
+
+    var body: some View {
+        GeometryReader { geometry in
+            let size = geometry.size
+            let visible = coverVisibleRegion(aspect: record.aspectRatio, in: size)
+            ZStack {
+                if let subject = record.primaryFaceRect ?? record.salientRect {
+                    let width = subject.width * visible.width
+                    let height = subject.height * visible.height
+                    let x = visible.minX + subject.x * visible.width + width / 2
+                    // Vision 约定左下原点；SwiftUI 顶边原点需要翻转。
+                    let y = visible.minY + (1 - subject.y - subject.height) * visible.height + height / 2
+                    let box = CGRect(
+                        x: max(visible.minX, min(x - width / 2, visible.maxX - width)),
+                        y: max(visible.minY, min(y - height / 2, visible.maxY - height)),
+                        width: min(width, visible.width),
+                        height: min(height, visible.height)
+                    )
+                    RoundedRectangle(cornerRadius: 3)
+                        .strokeBorder(.green, lineWidth: 2)
+                        .frame(width: box.width, height: box.height)
+                        .position(x: box.midX, y: box.midY)
+                    Text("主体")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(.green, in: Capsule())
+                        .position(
+                            x: min(max(visible.minX + 18, box.minX + 18), visible.maxX - 18),
+                            y: max(visible.minY + 9, box.minY - 6)
+                        )
+                }
+                if let rect = record.composition?.crops.first?.rect {
+                    let width = rect.width * visible.width
+                    let height = rect.height * visible.height
+                    let x = visible.minX + (rect.x + rect.width / 2) * visible.width
+                    let y = visible.minY + (1 - rect.y - rect.height / 2) * visible.height
+                    let box = CGRect(
+                        x: max(visible.minX, min(x - width / 2, visible.maxX - width)),
+                        y: max(visible.minY, min(y - height / 2, visible.maxY - height)),
+                        width: min(width, visible.width),
+                        height: min(height, visible.height)
+                    )
+                    RoundedRectangle(cornerRadius: 3)
+                        .strokeBorder(
+                            .yellow,
+                            style: StrokeStyle(lineWidth: 1.5, dash: [5, 3])
+                        )
+                        .frame(width: box.width, height: box.height)
+                        .position(x: box.midX, y: box.midY)
+                }
+            }
+            // 框只允许出现在照片可见区域内。
+            .clipShape(Rectangle())
+        }
+        .allowsHitTesting(false)
+    }
+
+    /// scaledToFill 的可见区间：照片按 cover 铺满容器时被裁掉的部分。
+    private func coverVisibleRegion(aspect: Double, in size: CGSize) -> CGRect {
+        let container = max(0.01, aspect)
+        let viewAspect = size.width / max(1, size.height)
+        if viewAspect > container {
+            // 容器更宽：左右被裁，照片高度铺满。
+            let visibleWidth = size.height * container
+            return CGRect(
+                x: (size.width - visibleWidth) / 2,
+                y: 0,
+                width: visibleWidth,
+                height: size.height
+            )
+        } else {
+            // 容器更高：上下被裁，照片宽度铺满。
+            let visibleHeight = size.width / container
+            return CGRect(
+                x: 0,
+                y: (size.height - visibleHeight) / 2,
+                width: size.width,
+                height: visibleHeight
+            )
         }
     }
 }

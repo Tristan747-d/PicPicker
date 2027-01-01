@@ -292,16 +292,7 @@ struct StatusSection: View {
                     .font(.caption)
                     .foregroundStyle(.green)
             }
-            HStack(spacing: 12) {
-                if let score = Optional(record.score) {
-                    Text("综合 \(String(format: "%.3f", score))")
-                }
-                if let distance = record.distanceToBest {
-                    Text("与最佳距离 \(String(format: "%.3f", distance))")
-                }
-            }
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
+            // V12：去掉「综合」与「与最佳距离」——评分卡下方已完整展开各项分数。
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

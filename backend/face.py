@@ -137,11 +137,32 @@ class FaceAnalyzer:
             det_score = float(scores[i])
             k5 = kps[i]
             emb = self._arcface(bgr, k5) if det_score > 0.4 else None
+            # 眼睛区域：SCRFD 的 5 点地标里前两点是双眼角，
+            # 用它们推出覆盖双眼的矩形（Vision 的 EAR 判定会因姿态门控跳过，
+            # 这里不依赖姿态，主体/眼睛清晰度始终可用）。
+            eye_rect = None
+            try:
+                eye_l = np.asarray(k5[0], dtype=np.float32)
+                eye_r = np.asarray(k5[1], dtype=np.float32)
+                cx = float((eye_l[0] + eye_r[0]) / 2.0)
+                cy = float((eye_l[1] + eye_r[1]) / 2.0)
+                half_w = float(np.linalg.norm(eye_r - eye_l)) * 0.75
+                half_h = half_w * 0.45
+                eye_rect = [
+                    max(0.0, cx - half_w),
+                    max(0.0, cy - half_h),
+                    min(float(w), cx + half_w) - max(0.0, cx - half_w),
+                    min(float(h), cy + half_h) - max(0.0, cy - half_h),
+                ]
+            except Exception:
+                eye_rect = None
+
             face = {
                 "box": box.tolist(),
                 "det_score": det_score,
                 "landmark5": k5.tolist(),
                 "embedding": emb.tolist() if emb is not None else None,
+                "eye_rect": eye_rect,
             }
             faces.append(face)
         return faces

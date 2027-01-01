@@ -78,7 +78,15 @@ def _analyze_one(item: ImageItem, fa: FaceAnalyzer) -> dict[str, Any]:
     embedding = None
     if primary:
         x1, y1, x2, y2 = primary["box"]
-        primary_rect = [x1 / w, 1.0 - y2 / h, x2 / w, 1.0 - y1 / h]
+        # Vision 约定的归一化矩形：左下角原点 + 宽高。
+        # 之前返回的是点坐标 [x1, y1, x2, y2]，Swift 侧按宽高解析导致框错位、
+        # 主体区域清晰度恒为 0。
+        primary_rect = [
+            x1 / w,
+            1.0 - y2 / h,
+            (x2 - x1) / w,
+            (y2 - y1) / h,
+        ]
         embedding = primary.get("embedding")
         crop = gray[int(y1):int(y2), int(x1):int(x2)]
         if crop.size > 0:
@@ -95,6 +103,7 @@ def _analyze_one(item: ImageItem, fa: FaceAnalyzer) -> dict[str, Any]:
         "primaryFaceRect": primary_rect,
         "faceQuality": face_quality,
         "embedding": embedding,
+        "eyeRect": primary.get("eye_rect") if primary else None,
         "phash": phash,
         "_face_t": round(face_t, 4),
         "capture_date": item.capture_date,

@@ -634,6 +634,27 @@ struct StageBanner: View {
                     }
                 }
 
+                // V12：人物集合筛选放在标题栏（红圈位置），不必切到总览。
+                if !model.personCollections.isEmpty,
+                   model.snapshot.stage == .reviewing || model.snapshot.stage == .finished {
+                    Divider()
+                        .frame(height: 38)
+                        .padding(.horizontal, 4)
+                    Picker("人物", selection: Binding(
+                        get: { model.filter.personID ?? 0 },
+                        set: { model.filter.personID = $0 > 0 ? $0 : nil }
+                    )) {
+                        Text("全部人物").tag(0)
+                        ForEach(model.personCollections, id: \.id) { person in
+                            Text("人物 #\(person.id) (\(person.photoCount))").tag(person.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 140)
+                    .help("只看某个人的照片（ArcFace 跨照片识别）")
+                }
+
                 if model.snapshot.stage == .reviewing || model.snapshot.stage == .finished,
                    let record = model.scoreFocusRecord {
                     Divider()
@@ -646,18 +667,12 @@ struct StageBanner: View {
 
                 if model.snapshot.stage == .reviewing || model.snapshot.stage == .finished {
                     let summary = model.snapshot.summary
+                    // V12：数据栏精简为「照片 / 重复组 / 删除」。
+                    // 废片（含虚焦与红黄标）已由 Approval 汇总到「删除」，不再单列。
                     HStack(spacing: 10) {
                         StatChip(title: "照片", value: "\(summary.analyzed)", tint: .secondary)
                         StatChip(title: "重复组", value: "\(model.groups.filter { $0.id != 0 && !$0.isReviewBatch }.count)", tint: .accentColor)
-                        StatChip(title: "批量", value: "\(model.groups.filter(\.isReviewBatch).count)", tint: .purple)
-                        StatChip(title: "通过", value: "\(model.passedPhotoCount)", tint: .green)
                         StatChip(title: "删除", value: "\(model.unapprovedPhotoCount)", tint: .red)
-                        StatChip(title: "红标", value: "\(summary.redFlagged)", tint: .red)
-                        StatChip(title: "黄标", value: "\(summary.yellowFlagged)", tint: .orange)
-                        StatChip(title: "虚焦", value: "\(summary.blurry)", tint: .brown)
-                        if model.snapshot.reusedFromDisk > 0 {
-                            StatChip(title: "增量复用", value: "\(model.snapshot.reusedFromDisk)", tint: .teal)
-                        }
                     }
                     if let record = model.scoreFocusRecord {
                         Divider()

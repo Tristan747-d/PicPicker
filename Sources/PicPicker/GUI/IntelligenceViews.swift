@@ -4,7 +4,6 @@ import SwiftUI
 struct ScoreCard: View {
     let record: ImageRecord
     var scale: CGFloat = 1
-    @State private var showRegions = false
 
     private var breakdown: QualityBreakdown {
         record.breakdown ?? Scoring.evaluate(record, scene: record.scene)
@@ -22,57 +21,63 @@ struct ScoreCard: View {
                     .lineLimit(2)
                     .minimumScaleFactor(0.8)
                 Spacer(minLength: 0)
-                Button {
-                    showRegions.toggle()
-                } label: {
-                    Image(systemName: "scope")
-                        .font(.system(size: 12 * scale))
-                }
-                .buttonStyle(.borderless)
-                .help("显示算法区域")
-                .popover(isPresented: $showRegions, arrowEdge: .trailing) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("算法关注区域")
-                            .font(.headline)
-                        Text("绿框：主体 / 人脸；黄框：建议裁切")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        RegionThumbnail(record: record)
-                            .frame(width: 460, height: 340)
-                    }
-                    .padding(14)
-                }
             }
+
+            // V12：算法关注区域改为直接画在审阅页的照片上（悬停即显示），此处不再重复。
+            Text("悬停照片可看到算法关注区域：绿框主体 / 黄框建议裁切")
+                .font(.system(size: 10.5 * scale))
+                .foregroundStyle(.tertiary)
 
             // 单列对齐：名称、进度条、分数各自成列，扫读时不会左右跳。
             VStack(spacing: 7 * scale) {
                 ForEach(breakdown.items(for: record.scene)) { item in
-                    HStack(spacing: 8) {
-                        Text(item.name)
-                            .font(.system(size: 12.5 * scale))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .frame(width: 80 * scale, alignment: .leading)
-                        GeometryReader { geometry in
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(Color.primary.opacity(0.08))
-                                Capsule()
-                                    .fill(tint(item.value).gradient)
-                                    .frame(width: max(3, geometry.size.width * item.value / 100))
-                            }
-                            .frame(maxHeight: .infinity, alignment: .center)
-                        }
-                        .frame(height: 6)
-                        Text("\(Int(item.value.rounded()))")
-                            .font(.system(size: 12.5 * scale).monospacedDigit())
-                            .foregroundStyle(.primary)
-                            .frame(width: 28 * scale, alignment: .trailing)
-                    }
-                    .frame(height: 18 * scale)
+                    metricRow(item.name, value: item.value, scale: scale)
+                }
+            }
+
+            // V11 摄影专项质量：主体/眼睛清晰度、运动模糊、高光/暗部细节、色彩偏移。
+            if record.primaryFaceRect != nil || record.motionBlurScore > 0.01 {
+                Text("摄影专项")
+                    .font(.system(size: 11.5 * scale, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 2)
+                VStack(spacing: 7 * scale) {
+                    metricRow("主体清晰度", value: record.subjectSharpness * 100, scale: scale)
+                    metricRow("眼睛清晰度", value: record.eyeSharpness * 100, scale: scale)
+                    metricRow("运动模糊", value: 100 - record.motionBlurScore * 100, scale: scale)
+                    metricRow("高光细节", value: record.highlightDetail * 100, scale: scale)
+                    metricRow("暗部细节", value: record.shadowDetail * 100, scale: scale)
+                    metricRow("色彩偏移", value: 100 - record.colorShift * 100, scale: scale)
                 }
             }
 
         }
+    }
+
+    /// 一行指标：名称 + 胶囊进度条 + 数值（评分卡与对比视图共用视觉）。
+    private func metricRow(_ name: String, value: Double, scale: CGFloat) -> some View {
+        HStack(spacing: 8) {
+            Text(name)
+                .font(.system(size: 12.5 * scale))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .frame(width: 80 * scale, alignment: .leading)
+            GeometryReader { geometry in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.08))
+                    Capsule()
+                        .fill(tint(value).gradient)
+                        .frame(width: max(3, geometry.size.width * min(1, max(0, value / 100))))
+                }
+                .frame(maxHeight: .infinity, alignment: .center)
+            }
+            .frame(height: 6)
+            Text("\(Int(value.rounded()))")
+                .font(.system(size: 12.5 * scale).monospacedDigit())
+                .foregroundStyle(.primary)
+                .frame(width: 28 * scale, alignment: .trailing)
+        }
+        .frame(height: 18 * scale)
     }
 
     private func tint(_ value: Double) -> Color {
@@ -233,8 +238,8 @@ struct StatisticsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    section("器材使用与保留率", buckets: stats.cameras)
-                    section("镜头", buckets: stats.lenses)
+                    section("器材使用与排除率", buckets: stats.cameras)
+                    section("镜头使用与排除率", buckets: stats.lenses)
                     section("场景", buckets: stats.scenes)
                     section("焦段", buckets: stats.focalLengths)
                     section("快门", buckets: stats.shutter)
@@ -276,20 +281,22 @@ struct StatisticsView: View {
                             .font(.caption)
                             .lineLimit(1)
                             .frame(width: 180, alignment: .leading)
+                        // V12：显示排除率（= 100% - 保留率），与「按 X 排除废片」的流程一致。
+                        let excludedRate = 1 - bucket.rate
                         GeometryReader { geometry in
                             ZStack(alignment: .leading) {
                                 Capsule().fill(Color.primary.opacity(0.07))
                                 Capsule()
-                                    .fill(Color.accentColor.gradient)
-                                    .frame(width: max(3, geometry.size.width * bucket.rate))
+                                    .fill(excludedRate > 0.5 ? Color.orange.gradient : Color.accentColor.gradient)
+                                    .frame(width: max(3, geometry.size.width * excludedRate))
                             }
                         }
                         .frame(height: 6)
-                        Text("\(bucket.kept)/\(bucket.total)")
+                        Text("\(bucket.total - bucket.kept)/\(bucket.total)")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .frame(width: 64, alignment: .trailing)
-                        Text("\(Int((bucket.rate * 100).rounded()))%")
+                        Text("\(Int((excludedRate * 100).rounded()))%")
                             .font(.caption.monospacedDigit())
                             .frame(width: 38, alignment: .trailing)
                     }

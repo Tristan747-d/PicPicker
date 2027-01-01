@@ -108,6 +108,13 @@ struct PreviewMetric: Codable {
     let focus: Double
     let focusRaw: Double
     let lumaStd: Double
+    /// V11 摄影专项：主体/眼睛清晰度、运动模糊、高光/暗部细节、色彩偏移。
+    var subjectSharpness: Double = 0
+    var eyeSharpness: Double = 0
+    var motionBlurScore: Double = 0
+    var highlightDetail: Double = 0
+    var shadowDetail: Double = 0
+    var colorShift: Double = 0
     let aesthetics: Double?
     let exposure: Double
     let score: Double
@@ -290,6 +297,12 @@ enum Renderer {
             focus: focus,
             focusRaw: focusRaw,
             lumaStd: lumaStd,
+            subjectSharpness: (record.subjectSharpness * 100).rounded() / 100,
+            eyeSharpness: (record.eyeSharpness * 100).rounded() / 100,
+            motionBlurScore: (record.motionBlurScore * 100).rounded() / 100,
+            highlightDetail: (record.highlightDetail * 100).rounded() / 100,
+            shadowDetail: (record.shadowDetail * 100).rounded() / 100,
+            colorShift: (record.colorShift * 100).rounded() / 100,
             aesthetics: aesthetics,
             exposure: exposure,
             score: (record.score * 1000).rounded() / 1000,
