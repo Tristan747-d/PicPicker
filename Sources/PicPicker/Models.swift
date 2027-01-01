@@ -204,6 +204,19 @@ final class ImageRecord: @unchecked Sendable {
     var isUtility = false
     var sharpness = 0.0
     var sharpnessRaw = 0.0
+    /// 主体（最大人脸/人像）区域的清晰度，0…1。解决"背景清晰但人物眼睛失焦"。
+    var subjectSharpness = 0.0
+    var subjectSharpnessRaw = 0.0
+    /// 眼睛区域的清晰度，0…1；无人脸时为 0。
+    var eyeSharpness = 0.0
+    /// 运动模糊强度，0…1（1 表示严重方向性运动模糊）。
+    var motionBlurScore = 0.0
+    /// 高光可恢复性：0 = 严重过曝不可救，1 = 高光仍有充足细节。
+    var highlightDetail = 0.5
+    /// 暗部细节保留，0…1。
+    var shadowDetail = 0.5
+    /// 色彩偏移程度，0 = 白平衡正常，1 = 严重偏色。
+    var colorShift = 0.0
     var exposure = 0.5
     var meanLuma = 0.5
     var luminanceStd = 0.0
@@ -250,6 +263,9 @@ final class ImageRecord: @unchecked Sendable {
     var personID: Int?
     /// 这张照片里检测到的人脸数量（已剔除误检）。
     var personFaceCount: Int?
+    /// V11：主脸的 ArcFace 512 维嵌入（后端产出），用于跨照片人物身份聚类。
+    /// 只用于审阅展示与身份集合，不参与重命名。
+    var faceEmbedding: [Float]?
     var targetName: String?
     var distanceToBest: Double?
     var blackClippedFraction = 0.0

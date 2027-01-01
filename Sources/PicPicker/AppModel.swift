@@ -317,6 +317,18 @@ final class AppModel: @unchecked Sendable {
                         }
                     }
                 }
+                // V11：ArcFace 跨照片人物身份。有嵌入的记录用嵌入聚类覆盖
+                // personID；无嵌入的记录保留 PeopleGrouper 结果。
+                var identityOutcome: IdentityClusterer.Outcome?
+                if pickable.contains(where: { $0.faceEmbedding != nil }) {
+                    let (byPerson, outcome) = IdentityClusterer.cluster(records: pickable)
+                    identityOutcome = outcome
+                    for record in pickable {
+                        if let person = byPerson[ObjectIdentifier(record)] {
+                            record.personID = person
+                        }
+                    }
+                }
                 let index = SimilarityIndex(records: pickable, profile: groupingProfile)
                 var grouped = index.groups(threshold: self.currentThreshold)
                 if let dumpPath = self.dumpPairsPath {
@@ -372,7 +384,10 @@ final class AppModel: @unchecked Sendable {
                     folder: folder,
                     records: ordered + companions,
                     groups: grouped,
-                    stage: "reviewing"
+                    stage: "reviewing",
+                    backendVersion: BackendClient.enabled ? "V10-backend" : "AppleVision",
+                    analysisSeconds: startedAt.map { Date().timeIntervalSince($0) },
+                    totalPhotos: ordered.count
                 )
 
                 if self.autoApply {

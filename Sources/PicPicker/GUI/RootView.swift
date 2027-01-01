@@ -295,6 +295,12 @@ struct ReviewView: View {
                 ApplyReportBar(report: report)
             }
         }
+        .overlay {
+            if let pair = model.comparePair {
+                CompareView(left: pair.0, right: pair.1)
+                    .transition(.opacity)
+            }
+        }
         .onAppear(perform: installKeyboardMonitor)
         .onDisappear(perform: removeEventMonitors)
     }
@@ -356,6 +362,14 @@ struct ReviewView: View {
                 guard !model.showOverview, let group = model.selectedGroup else { return event }
                 let best: ImageRecord = group.recommendedWinner ?? group.winner
                 model.setWinner(best)
+                return nil
+            }
+            if key == "c" {
+                if model.comparePair != nil {
+                    model.closeCompare()
+                } else {
+                    model.openCompare()
+                }
                 return nil
             }
             guard !model.showOverview, let record = model.keyboardTargetRecord else { return event }

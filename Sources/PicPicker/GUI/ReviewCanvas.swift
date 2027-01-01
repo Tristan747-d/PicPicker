@@ -47,6 +47,10 @@ struct ReviewCanvas: View {
 
 struct OverviewGrid: View {
     @EnvironmentObject private var model: AppViewModel
+    @State private var showNLInput = false
+    @State private var nlText = ""
+    @State private var showSaveScheme = false
+    @State private var schemeName = ""
 
     private let columns = [GridItem(.adaptive(minimum: 150, maximum: 240), spacing: 12)]
 
@@ -91,6 +95,30 @@ struct OverviewGrid: View {
                     .toggleStyle(.checkbox)
                     .font(.caption)
 
+                // V11 复合筛选
+                Picker("人脸", selection: Binding(
+                    get: { model.filter.minFaceCount ?? 0 },
+                    set: { model.filter.minFaceCount = $0 > 0 ? $0 : nil }
+                )) {
+                    Text("全部").tag(0)
+                    Text("≥1 人").tag(1)
+                    Text("≥3 人(合影)").tag(3)
+                }
+                .labelsHidden().pickerStyle(.menu).frame(width: 108)
+
+                Toggle("主体清晰", isOn: Binding(
+                    get: { (model.filter.minSubjectSharpness ?? 0) >= 0.55 },
+                    set: { model.filter.minSubjectSharpness = $0 ? 0.55 : nil }
+                )).toggleStyle(.checkbox).font(.caption)
+
+                Toggle("眼睛清晰", isOn: Binding(
+                    get: { (model.filter.minEyeSharpness ?? 0) >= 0.50 },
+                    set: { model.filter.minEyeSharpness = $0 ? 0.50 : nil }
+                )).toggleStyle(.checkbox).font(.caption)
+
+                Toggle("各组最佳", isOn: $model.filter.onlyGroupBest)
+                    .toggleStyle(.checkbox).font(.caption)
+
                 Text("\(model.overviewRecords.count) 张")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -101,6 +129,28 @@ struct OverviewGrid: View {
                     .keyboardShortcut("a", modifiers: .command)
                 Button("定位") { model.jumpToSelected() }
                     .disabled(model.selectedRecordIDs.isEmpty && model.lastSelectedRecordID == nil)
+
+                // V11：自然语言选片 + 保存筛选方案
+                Menu {
+                    ForEach(model.savedFilters.keys.sorted(), id: \.self) { name in
+                        Button(name) { model.applyFilterScheme(named: name) }
+                    }
+                    if !model.savedFilters.isEmpty { Divider() }
+                    Button("保存当前筛选…") { saveScheme() }
+                    ForEach(model.savedFilters.keys.sorted(), id: \.self) { name in
+                        Button("删除「\(name)」", role: .destructive) { model.deleteFilterScheme(named: name) }
+                    }
+                } label: {
+                    Label("方案", systemImage: "line.3.horizontal.decrease.circle")
+                }
+                .menuStyle(.borderlessButton)
+
+                Button {
+                    showNLInput.toggle()
+                } label: {
+                    Label("智能筛选", systemImage: "wand.and.stars")
+                }
+                .help("用一句自然语言筛选照片")
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 9)
@@ -137,6 +187,44 @@ struct OverviewGrid: View {
             }
         }
         .onExitCommand { model.clearSelection() }
+        .sheet(isPresented: $showNLInput) {
+            VStack(spacing: 14) {
+                Text("自然语言选片").font(.headline)
+                TextField("例如：找出所有睁眼、表情自然的合影", text: $nlText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(minWidth: 420)
+                    .onSubmit { applyNL() }
+                HStack {
+                    Button("取消", role: .cancel) { showNLInput = false }
+                    Button("应用筛选") { applyNL() }
+                        .keyboardShortcut(.return, modifiers: [])
+                        .disabled(nlText.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                if let status = model.statusMessage {
+                    Text(status).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(24)
+            .frame(minWidth: 480)
+        }
+        .alert("保存筛选方案", isPresented: $showSaveScheme) {
+            TextField("方案名", text: $schemeName)
+            Button("保存") { model.saveFilterScheme(named: schemeName); schemeName = "" }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("以当前筛选条件保存，之后可从「方案」菜单一键应用")
+        }
+    }
+
+    private func applyNL() {
+        model.applyNaturalLanguageFilter(nlText)
+        nlText = ""
+        showNLInput = false
+    }
+
+    private func saveScheme() {
+        schemeName = model.filter.displayName()
+        showSaveScheme = true
     }
 }
 

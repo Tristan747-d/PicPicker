@@ -4,8 +4,8 @@ import Foundation
 import QuickLookUI
 import SwiftUI
 
-struct ReviewFilter: Equatable {
-    enum Mode: String, CaseIterable, Identifiable {
+struct ReviewFilter: Equatable, Codable {
+    enum Mode: String, Codable, CaseIterable, Identifiable {
         case all = "全部"
         case duplicate = "重复组"
         case batch = "无重复"
@@ -21,6 +21,86 @@ struct ReviewFilter: Equatable {
     var scene: SceneKind?
     var minRating = 0
     var onlyUnrated = false
+
+    // MARK: - V11 复合条件（可保存为筛选方案）
+    /// 主体/人脸数量筛选（最小值，nil 表示不限）。
+    var minFaceCount: Int?
+    /// 主体区域清晰度下限（0…1）。
+    var minSubjectSharpness: Double?
+    /// 眼睛清晰度下限（0…1）。
+    var minEyeSharpness: Double?
+    /// 闭眼人数上限（0 表示不接受有闭眼）。
+    var maxClosedEyes: Int?
+    /// 每组保留最佳时按最佳分筛选（只显示各组最佳）。
+    var onlyGroupBest: Bool = false
+
+    /// 该条件是否全部为默认（无筛选）。
+    var isEmpty: Bool {
+        mode == .all
+            && scene == nil
+            && minRating == 0
+            && !onlyUnrated
+            && minFaceCount == nil
+            && minSubjectSharpness == nil
+            && minEyeSharpness == nil
+            && maxClosedEyes == nil
+            && !onlyGroupBest
+    }
+
+    /// 生成方案名（按条件给出可读名）。
+    func displayName() -> String {
+        guard !isEmpty else { return "全部照片" }
+        var parts: [String] = []
+        if let minFace = minFaceCount { parts.append("人脸数≥\(minFace)") }
+        if let sharp = minSubjectSharpness { parts.append("主体清晰度≥\(Int(sharp * 100))") }
+        if let eye = minEyeSharpness { parts.append("眼睛清晰度≥\(Int(eye * 100))") }
+        if let closed = maxClosedEyes { parts.append(closed == 0 ? "无闭眼" : "闭眼≤\(closed)") }
+        if onlyGroupBest { parts.append("各组最佳") }
+        if let scene { parts.append("场景：\(scene.displayName)") }
+        if minRating > 0 { parts.append("星级≥\(minRating)") }
+        if onlyUnrated { parts.append("未评星") }
+        return parts.isEmpty ? mode.rawValue : parts.joined(separator: " · ")
+    }
+
+    static func matches(_ record: ImageRecord, group: PhotoGroup?, _ filter: ReviewFilter) -> Bool {
+        switch filter.mode {
+        case .all:
+            break
+        case .duplicate:
+            guard let group, !group.isReviewBatch, group.id != 0 else { return false }
+        case .batch:
+            guard group?.isReviewBatch == true else { return false }
+        case .unprocessed:
+            if record.isUserExcluded || record.isUserKept || record.isUserWinner { return false }
+            if let group, !group.isReviewBatch, group.id != 0, record === group.winner { return false }
+            if record.rating > 0 { return false }
+        case .flagged:
+            guard record.isExcludedFromPicking || record.hasYellowFlag else { return false }
+        case .excluded:
+            guard record.isUserExcluded else { return false }
+        case .rated:
+            guard record.rating > 0 else { return false }
+        }
+        if filter.minRating > 0, record.rating < filter.minRating { return false }
+        if filter.onlyUnrated, record.rating != 0 { return false }
+        if let scene = filter.scene, record.scene != scene { return false }
+        // 复合条件
+        if let minFace = filter.minFaceCount,
+           (record.personFaceCount ?? record.faceCount) < minFace { return false }
+        if let minSubject = filter.minSubjectSharpness,
+           record.subjectSharpness < minSubject { return false }
+        if let minEye = filter.minEyeSharpness,
+           record.eyeSharpness < minEye { return false }
+        if let maxClosed = filter.maxClosedEyes {
+            let closed = (record.eyesClosed ? 1 : 0)
+            if closed > maxClosed { return false }
+        }
+        if filter.onlyGroupBest {
+            guard let group, group.id != 0, !group.isReviewBatch,
+                  record === group.winner else { return false }
+        }
+        return true
+    }
 }
 
 /// SwiftUI 层对 `AppModel` 的观察适配。
@@ -84,6 +164,9 @@ final class AppViewModel: ObservableObject {
     @Published var showOverview = false
     @Published var filter = ReviewFilter()
     @Published var lastSelectedRecordID: ObjectIdentifier?
+    /// 已保存的筛选方案（V11 智能筛选方案）。
+    @Published private(set) var savedFilters: [String: ReviewFilter] = [:]
+    private static let filterSchemesKey = "PicPicker.filterSchemes"
     /// 偏好学习：当前待比较的一对照片；nil 表示不在比较模式。
     @Published var preferencePair: (ImageRecord, ImageRecord)?
     /// 本轮学习队列：进入学习模式时冻结，选一对少一对。
@@ -92,6 +175,8 @@ final class AppViewModel: ObservableObject {
     @Published private(set) var preferenceTotal = 0
     @Published var showStatistics = false
     @Published var statusBanner: String?
+    /// V11 对比视图：选中的两张待对比照片。
+    @Published var comparePair: (ImageRecord, ImageRecord)?
     @Published private(set) var recentProjects: [ProjectManifest] = []
 
     private let model: AppModel
@@ -113,8 +198,56 @@ final class AppViewModel: ObservableObject {
         self.snapshot = model.snapshot()
         let stored = UserDefaults.standard.object(forKey: "PicPicker.useSceneAdaptation") as? Bool ?? true
         model.groupingProfile.sceneAdaptation = stored
+        savedFilters = Self.loadSavedFilters()
         startTicking()
         reloadRecentProjects()
+    }
+
+    // MARK: - V11 筛选方案
+
+    /// 保存当前筛选为方案，可覆盖同名。
+    func saveFilterScheme(named name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !filter.isEmpty else { return }
+        savedFilters[trimmed] = filter
+        persistFilterSchemes()
+    }
+
+    func deleteFilterScheme(named name: String) {
+        savedFilters.removeValue(forKey: name)
+        persistFilterSchemes()
+    }
+
+    /// V11 自然语言选片：解析指令并应用到筛选。
+    func applyNaturalLanguageFilter(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let result = NLFilter.parse(trimmed)
+        filter = result.filter
+        if result.filter.isEmpty {
+            statusMessage = "未能识别筛选条件：\(trimmed)"
+        } else if result.unmatched.isEmpty {
+            statusMessage = "已应用筛选：\(result.filter.displayName())"
+        } else {
+            statusMessage = "已应用筛选：\(result.filter.displayName())（未识别：\(result.unmatched.joined(separator: "、"))）"
+        }
+    }
+
+    func applyFilterScheme(named name: String) {
+        if let scheme = savedFilters[name] {
+            filter = scheme
+        }
+    }
+
+    private func persistFilterSchemes() {
+        if let data = try? JSONEncoder().encode(savedFilters) {
+            UserDefaults.standard.set(data, forKey: Self.filterSchemesKey)
+        }
+    }
+
+    private static func loadSavedFilters() -> [String: ReviewFilter] {
+        guard let data = UserDefaults.standard.data(forKey: filterSchemesKey) else { return [:] }
+        return (try? JSONDecoder().decode([String: ReviewFilter].self, from: data)) ?? [:]
     }
 
     func reloadRecentProjects() {
@@ -394,6 +527,30 @@ final class AppViewModel: ObservableObject {
         inspectedRecord = record
     }
 
+    // MARK: - V11 选片结果对比
+
+    /// 打开对比视图：以当前组最佳与选中/焦点照片为左右两图。
+    func openCompare() {
+        guard let group = selectedGroup, group.records.count > 1, group.id != 0 else {
+            statusMessage = "当前组照片不足，无法对比"
+            return
+        }
+        let best = group.winner
+        let candidate = focusedRecord ?? hoveredRecord
+        let other = candidate.flatMap { target in
+            group.records.first { $0 === target }
+        } ?? group.sortedRecords.first { $0 !== best }
+        guard let other else {
+            statusMessage = "未找到可对比的第二张照片"
+            return
+        }
+        comparePair = (best, other)
+    }
+
+    func closeCompare() {
+        comparePair = nil
+    }
+
     var keyboardTargetRecord: ImageRecord? {
         if showOverview {
             if let hoveredRecord, overviewRecords.contains(where: { $0 === hoveredRecord }) {
@@ -671,28 +828,7 @@ final class AppViewModel: ObservableObject {
             let group = groups.first { group in
                 group.records.contains { $0 === record }
             }
-            switch filter.mode {
-            case .all:
-                break
-            case .duplicate:
-                guard let group, !group.isReviewBatch, group.id != 0 else { return false }
-            case .batch:
-                guard group?.isReviewBatch == true else { return false }
-            case .unprocessed:
-                if record.isUserExcluded || record.isUserKept || record.isUserWinner { return false }
-                if let group, !group.isReviewBatch, group.id != 0, record === group.winner { return false }
-                if record.rating > 0 { return false }
-            case .flagged:
-                guard record.isExcludedFromPicking || record.hasYellowFlag else { return false }
-            case .excluded:
-                guard record.isUserExcluded else { return false }
-            case .rated:
-                guard record.rating > 0 else { return false }
-            }
-            if filter.minRating > 0, record.rating < filter.minRating { return false }
-            if filter.onlyUnrated, record.rating != 0 { return false }
-            if let scene = filter.scene, record.scene != scene { return false }
-            return true
+            return ReviewFilter.matches(record, group: group, filter)
         }
     }
 

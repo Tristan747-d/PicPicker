@@ -369,6 +369,11 @@ struct ProjectManifest: Codable, Sendable {
     var scanCount: Int
     var analyzedCount: Int
     var groupCount: Int
+    /// V11 任务元信息：模型/后端版本、分析耗时、审阅进度。
+    var backendVersion: String?
+    var analysisSeconds: Double?
+    var reviewedCount: Int?
+    var totalPhotos: Int?
     var formatCounts: [String: Int]
     var cameraCounts: [String: Int]
     var lensCounts: [String: Int]
@@ -409,7 +414,10 @@ enum ProjectStore {
         folder: URL,
         records: [ImageRecord],
         groups: [PhotoGroup],
-        stage: String
+        stage: String,
+        backendVersion: String? = nil,
+        analysisSeconds: Double? = nil,
+        totalPhotos: Int? = nil
     ) {
         lock.lock()
         defer { lock.unlock() }
@@ -434,6 +442,12 @@ enum ProjectStore {
             scanCount: (existing?.scanCount ?? 0) + 1,
             analyzedCount: records.filter { $0.isAnalyzed && !$0.isCompanion }.count,
             groupCount: groups.filter { $0.id != 0 && !$0.isReviewBatch }.count,
+            backendVersion: backendVersion ?? existing?.backendVersion,
+            analysisSeconds: analysisSeconds ?? existing?.analysisSeconds,
+            reviewedCount: records.filter {
+                $0.isUserExcluded || $0.isUserKept || $0.isUserWinner || $0.rating > 0
+            }.count,
+            totalPhotos: totalPhotos ?? existing?.totalPhotos,
             formatCounts: formats,
             cameraCounts: cameras,
             lensCounts: lenses,

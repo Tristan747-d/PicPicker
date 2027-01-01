@@ -28,6 +28,8 @@ private struct VisionMetrics {
     let eyesClosed: Bool
     let eyeRatio: Double?
     let headCutoff: Bool
+    /// 眼睛区域像素矩形（Vision 坐标），用于眼睛清晰度。
+    let eyeRect: CGRect?
     let isDocument: Bool
     let horizonAngle: Double?
     let smudgeConfidence: Double?
@@ -256,6 +258,7 @@ enum ImageAnalyzer {
                     eyesClosed: eye.eyesClosed,
                     eyeRatio: eye.ratio,
                     headCutoff: eye.headCutoff,
+                    eyeRect: eye.eyeRect,
                     isDocument: false,
                     horizonAngle: nil,
                     smudgeConfidence: nil,
@@ -266,6 +269,10 @@ enum ImageAnalyzer {
                 // 2048px 原图上用 vImage/Accelerate 计算——与 V8.0.2 完全一致。
                 // 后端只替代慢的 Apple Vision 视觉层；448px 缩图会让拉普拉斯方差
                 // 等分辨率敏感指标失真，不能用于选优评分。
+                // V11：保存主脸嵌入，供跨照片人物身份聚类。
+                if let embedding = backend.embedding {
+                    record.faceEmbedding = embedding
+                }
                 record.backendAnalyzed = true
             } else {
                 metrics = await visionMetrics(for: image)
@@ -359,6 +366,31 @@ enum ImageAnalyzer {
             let sharpness = gray.sharpness(in: salientRect)
             record.sharpnessRaw = sharpness
             record.sharpness = normalizeSharpness(sharpness)
+
+            // V11 摄影专项质量分析：主体/眼睛区域清晰度、运动模糊、高光/阴影细节、色彩偏移。
+            let subjectRect = metrics.primaryFaceRect.flatMap {
+                gray.expandedPixelRect(fromNormalized: $0, padding: 0.08)
+            }
+            if let subjectRect {
+                record.subjectSharpnessRaw = gray.sharpness(in: subjectRect)
+                record.subjectSharpness = normalizeSharpness(record.subjectSharpnessRaw)
+            }
+            if let eyeRect = metrics.eyeRect {
+                record.eyeSharpness = normalizeSharpness(gray.sharpness(in: eyeRect))
+            }
+            record.motionBlurScore = gray.motionBlurScore()
+            record.highlightDetail = highlightDetailScore(
+                highlight: record.highlightClippedFraction,
+                deadWhite: record.isDeadWhite,
+                recoverable: record.highlightRecoverable
+            )
+            record.shadowDetail = shadowDetailScore(
+                shadow: record.shadowClippedFraction,
+                deadBlack: record.isDeadBlack,
+                recoverable: record.shadowRecoverable
+            )
+            record.colorShift = clamp(record.colorCast * 1.4)
+
             let color = GrayImage.colorMetrics(from: image)
             record.saturation = color.saturation
             record.colorfulness = color.colorfulness
@@ -590,6 +622,7 @@ enum ImageAnalyzer {
             eyesClosed: false,
             eyeRatio: nil,
             headCutoff: false,
+            eyeRect: nil,
             isDocument: false,
             horizonAngle: nil,
             smudgeConfidence: nil,
@@ -656,6 +689,7 @@ enum ImageAnalyzer {
             eyesClosed: eyeAnalysis.eyesClosed,
             eyeRatio: eyeAnalysis.ratio,
             headCutoff: eyeAnalysis.headCutoff,
+            eyeRect: eyeAnalysis.eyeRect,
             isDocument: detectedDocument,
             horizonAngle: horizonAngle.map { ($0 * 10).rounded() / 10 },
             smudgeConfidence: extra.smudge,
@@ -732,12 +766,15 @@ enum ImageAnalyzer {
         let eyesClosed: Bool
         let ratio: Double?
         let headCutoff: Bool
+        /// 主眼（平均左/右眼框并集）的像素矩形；用于眼睛区域清晰度。
+        let eyeRect: CGRect?
     }
 
     private static func analyzeEyes(_ faces: [FaceObservation], imageSize: CGSize) -> EyeAnalysis {
         var ratios: [Double] = []
         var closed = false
         var headCutoff = false
+        var eyeRects: [CGRect] = []
 
         for face in faces {
             let box = face.boundingBox.cgRect
@@ -760,6 +797,7 @@ enum ImageAnalyzer {
                 let ratio = eyeAspectRatio(points)
                 guard let ratio else { continue }
                 ratios.append(ratio)
+                if let rect = boundingRect(points) { eyeRects.append(rect) }
                 if ratio < Preprocess.eyeClosedRatio {
                     closed = true
                 }
@@ -767,7 +805,27 @@ enum ImageAnalyzer {
         }
 
         let average = ratios.isEmpty ? nil : ratios.reduce(0, +) / Double(ratios.count)
-        return EyeAnalysis(eyesClosed: closed, ratio: average, headCutoff: headCutoff)
+        var eyeRect: CGRect?
+        if let first = eyeRects.first {
+            eyeRect = eyeRects.reduce(first) { $0.union($1) }
+        }
+        return EyeAnalysis(
+            eyesClosed: closed, ratio: average, headCutoff: headCutoff,
+            eyeRect: eyeRect.map { CGRect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
+        )
+    }
+
+    /// 由一组点计算最小外接矩形（像素坐标）。
+    private static func boundingRect(_ points: [CGPoint]) -> CGRect? {
+        guard !points.isEmpty else { return nil }
+        let x = points.map(\.x)
+        let y = points.map(\.y)
+        return CGRect(
+            x: x.min() ?? 0,
+            y: y.min() ?? 0,
+            width: (x.max() ?? 0) - (x.min() ?? 0),
+            height: (y.max() ?? 0) - (y.min() ?? 0)
+        )
     }
 
     /// 标准 EAR：上下眼睑距离与眼角水平距离之比。
@@ -825,6 +883,29 @@ enum ImageAnalyzer {
         clamp(log1p(max(0, raw)) / log1p(1400))
     }
 
+    /// 高光细节保留度：0 = 严重过曝无细节，1 = 高光充足。
+    private static func highlightDetailScore(
+        highlight: Double, deadWhite: Bool, recoverable: Bool
+    ) -> Double {
+        if deadWhite { return 0 }
+        if highlight <= 0.02 { return 1 }
+        // 可恢复高光（RAW 有数据）算中等；8 位被裁掉就是丢细节
+        var value = 1 - clamp(highlight / 0.30)
+        if recoverable { value = max(value, 0.55) }
+        return clamp(value)
+    }
+
+    /// 暗部细节保留度：0 = 死黑无细节，1 = 暗部充足。
+    private static func shadowDetailScore(
+        shadow: Double, deadBlack: Bool, recoverable: Bool
+    ) -> Double {
+        if deadBlack { return 0 }
+        if shadow <= 0.02 { return 1 }
+        var value = 1 - clamp(shadow / 0.30)
+        if recoverable { value = max(value, 0.55) }
+        return clamp(value)
+    }
+
     /// 后端路径专用：补齐后端替代不了的 V8 细节——闭眼/断头（Vision 人脸地标 EAR）
     /// 与显著性区域（清晰度采样窗口）。各只跑一个轻量请求；
     /// 结果与 V8 纯 Vision 路径语义一致，避免能力回归。
@@ -842,7 +923,7 @@ enum ImageAnalyzer {
             }?.boundingBox.cgRect
             return (eye, salientRect)
         } catch {
-            return (EyeAnalysis(eyesClosed: false, ratio: nil, headCutoff: false), nil)
+            return (EyeAnalysis(eyesClosed: false, ratio: nil, headCutoff: false, eyeRect: nil), nil)
         }
     }
 
@@ -1069,6 +1150,42 @@ struct GrayImage {
         guard !residuals.isEmpty else { return 0 }
         let sorted = residuals.sorted()
         return clamp(sorted[sorted.count / 2] / 18)
+    }
+
+    /// 运动模糊强度，0…1。
+    ///
+    /// 方向性梯度比 + 整体清晰度联合估计：运动模糊沿运动方向抹平边缘，
+    /// 使水平/垂直梯度能量明显失衡；纯失焦则各方向均匀衰减。
+    /// 只在整体偏软（清晰度不高）时才报告运动模糊，避免把锐利照片的
+    /// 正常方向性纹理（如栅栏、条纹）误判为运动模糊。
+    func motionBlurScore() -> Double {
+        guard width > 16, height > 16 else { return 0 }
+        var horizontalEnergy = 0.0
+        var verticalEnergy = 0.0
+        let stepX = max(1, width / 128)
+        let stepY = max(1, height / 128)
+        var y = 1
+        while y < height - 1 {
+            var x = 1
+            while x < width - 1 {
+                let left = Double(pixels[y * width + x - 1])
+                let right = Double(pixels[y * width + x + 1])
+                let up = Double(pixels[(y - 1) * width + x])
+                let down = Double(pixels[(y + 1) * width + x])
+                horizontalEnergy += abs(right - left)
+                verticalEnergy += abs(down - up)
+                x += stepX
+            }
+            y += stepY
+        }
+        let total = horizontalEnergy + verticalEnergy
+        guard total > 1 else { return 0 }
+        // 方向失衡度：0 = 各向同性（失焦），1 = 完全单向（强运动模糊）
+        let imbalance = abs(horizontalEnergy - verticalEnergy) / total
+        // 整体清晰度低才归因于运动模糊；用拉普拉斯方差做门控
+        let overall = sharpness(in: nil)
+        let softness = 1 - clamp(log1p(overall) / log1p(1400))
+        return clamp(imbalance * 2 * softness)
     }
 
     private struct RGBSample {

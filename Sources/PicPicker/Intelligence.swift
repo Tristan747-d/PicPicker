@@ -356,14 +356,42 @@ enum Scoring {
 
         if record.sharpness > 0.62 { positives.append("主体对焦准确") }
         if record.sharpness < 0.35 { negatives.append("主体清晰度偏低") }
+        // 摄影专项：主体/眼睛区域清晰度，区分"整张清晰但人眼失焦"
+        if record.primaryFaceRect != nil {
+            if record.subjectSharpness > 0.60 {
+                positives.append("人像主体清晰")
+            } else if record.subjectSharpness < 0.42 {
+                negatives.append("人像主体对焦不足")
+            }
+            if record.eyeSharpness < 0.50 {
+                negatives.append("人物眼睛对焦偏软")
+            }
+        }
+        // 运动模糊 vs 失焦
+        if record.motionBlurScore > 0.55 {
+            negatives.append("存在运动模糊")
+        }
         if let face = record.faceQuality, face > 0.66 { positives.append("人物表情质量较高") }
         if record.eyesClosed { negatives.append("检测到闭眼") }
         if record.headCutoff { negatives.append("头部贴近画面边缘") }
         if record.exposure > 0.72 { positives.append("曝光控制稳定") }
-        if record.highlightClippedFraction > 0.06 { negatives.append("高光略有损失") }
-        if record.shadowClippedFraction > 0.12 { negatives.append("暗部细节偏少") }
+        // 高光/阴影细节独立验证
+        if record.highlightClippedFraction > 0.06, record.highlightDetail < 0.65 {
+            negatives.append(record.highlightRecoverable ? "高光损失较大，RAW 可部分恢复" : "高光溢出，细节已丢失")
+        } else if record.highlightClippedFraction > 0.06 {
+            negatives.append("高光略有损失")
+        }
+        if record.shadowClippedFraction > 0.12, record.shadowDetail < 0.65 {
+            negatives.append(record.shadowRecoverable ? "暗部细节不足，RAW 可部分恢复" : "暗部细节缺失")
+        } else if record.shadowClippedFraction > 0.12 {
+            negatives.append("暗部细节偏少")
+        }
         if record.isDeadWhite { negatives.append("大片死白，缺少细节") }
         if record.isDeadBlack { negatives.append("大片死黑，缺少细节") }
+        // 色彩偏移独立验证
+        if record.colorShift > 0.35 {
+            negatives.append("存在明显偏色，建议调整白平衡")
+        }
         if let moment = record.momentScore, moment > 62 { positives.append("捕捉到较强的动作瞬间") }
         if let advice = record.composition {
             if advice.headroom > 0.35 { negatives.append("头顶留白偏多") }
