@@ -274,9 +274,16 @@ struct ReviewView: View {
 
             if model.snapshot.stage == .reviewing || model.snapshot.stage == .finished || isFailed {
                 HStack(spacing: 0) {
-                    ReviewCanvas()
-                        .frame(minWidth: 560, maxWidth: .infinity)
-                    if model.showInspector {
+                    // 对比模式：直接在页面内平铺两张图并同步缩放，不弹独立窗口。
+                    if let pair = model.comparePair {
+                        CompareView(left: pair.0, right: pair.1)
+                            .transition(.opacity)
+                    } else {
+                        ReviewCanvas()
+                            .frame(minWidth: 560, maxWidth: .infinity)
+                    }
+                    // 对比模式下不用 EXIF 栏（指标已在对比视图下方并排展示）。
+                    if model.showInspector, model.comparePair == nil {
                         Divider()
                         InspectorPanel()
                             .frame(width: 292)
@@ -298,13 +305,7 @@ struct ReviewView: View {
                 ApplyReportBar(report: report)
             }
         }
-        .overlay {
-            if let pair = model.comparePair {
-                CompareView(left: pair.0, right: pair.1)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .center)))
-                    .animation(.easeOut(duration: 0.22), value: model.comparePair != nil)
-            }
-        }
+        .animation(.easeInOut(duration: 0.2), value: model.comparePair != nil)
         .onAppear(perform: installKeyboardMonitor)
         .onDisappear(perform: removeEventMonitors)
     }

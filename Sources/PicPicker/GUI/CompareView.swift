@@ -3,8 +3,8 @@ import CoreGraphics
 import Foundation
 import SwiftUI
 
-/// V11 选片结果对比：左右并排同步缩放/平移，100% 局部查看，EXIF/指标并排，
-/// 差异区域高亮。用于在重复组里快速比较最佳与候选、或两张相似照片。
+/// V12 选片结果对比：在审阅页内直接平铺两张图，共享同一套缩放/平移状态，
+/// 同步放大查看细节（100% 局部）。不做全屏弹层，不遮挡界面。
 struct CompareView: View {
     @EnvironmentObject private var model: AppViewModel
     let left: ImageRecord
@@ -12,7 +12,7 @@ struct CompareView: View {
 
     @State private var leftImage: NSImage?
     @State private var rightImage: NSImage?
-    /// 同步缩放与平移；手势作用在左侧，右侧跟随。
+    /// 同步缩放与平移；任一侧操作，两侧一起跟随。
     @State private var scale = 1.0
     @State private var offset = CGPoint(x: 0, y: 0)
     @State private var isDragging = false
@@ -20,91 +20,117 @@ struct CompareView: View {
     @State private var originOffset = CGPoint(x: 0, y: 0)
 
     var body: some View {
-        ZStack {
-            // 半透明遮罩：点它可关闭，避免突兀的全屏硬覆盖
-            Color.black.opacity(0.55)
-                .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .onTapGesture { model.closeCompare() }
-
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Label("选片对比", systemImage: "arrow.left.and.right")
-                        .font(.headline)
-                    Text("左：\(left.originalName)").font(.caption).foregroundStyle(.secondary)
-                    Text("右：\(right.originalName)").font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("关闭") { model.closeCompare() }
-                        .keyboardShortcut(.escape, modifiers: [])
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .glass(cornerRadius: 0)
-
-                HStack(spacing: 0) {
-                    CompareImagePane(
-                        record: left,
-                        image: $leftImage,
-                        scale: $scale,
-                        offset: $offset,
-                        dragging: $isDragging,
-                        start: $dragStart,
-                        origin: $originOffset,
-                        isLeft: true
-                    )
-                    Divider()
-                    CompareImagePane(
-                        record: right,
-                        image: $rightImage,
-                        scale: $scale,
-                        offset: $offset,
-                        dragging: $isDragging,
-                        start: $dragStart,
-                        origin: $originOffset,
-                        isLeft: false
-                    )
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                Divider()
-                CompareInfoPanel(left: left, right: right)
-                    .frame(height: 180)
-
-                Divider()
-                CompareControlBar(
+        VStack(spacing: 0) {
+            header
+            Divider()
+            HStack(spacing: 0) {
+                CompareImagePane(
+                    image: $leftImage,
                     scale: $scale,
                     offset: $offset,
-                    isDragging: $isDragging
+                    dragging: $isDragging,
+                    start: $dragStart,
+                    origin: $originOffset
                 )
-                .frame(height: 44)
+                Divider()
+                CompareImagePane(
+                    image: $rightImage,
+                    scale: $scale,
+                    offset: $offset,
+                    dragging: $isDragging,
+                    start: $dragStart,
+                    origin: $originOffset
+                )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(24)
+            .padding(.bottom, 8)
+
+            Divider()
+            CompareInfoPanel(left: left, right: right)
+                .frame(height: 170)
+                .background(Color(nsColor: .windowBackgroundColor))
+            Divider()
+            controlBar
+                .frame(height: 42)
         }
+        .background(Color(nsColor: .windowBackgroundColor))
         .task {
-            leftImage = await ThumbnailStore.shared.preview(left.url, maxPixel: 2048)
-            rightImage = await ThumbnailStore.shared.preview(right.url, maxPixel: 2048)
+            async let l = ThumbnailStore.shared.preview(left.url, maxPixel: 2400)
+            async let r = ThumbnailStore.shared.preview(right.url, maxPixel: 2400)
+            leftImage = await l
+            rightImage = await r
         }
+    }
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            Label("对比", systemImage: "arrow.left.and.right")
+                .font(.subheadline.weight(.semibold))
+            Text(left.originalName)
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Image(systemName: "arrow.right").font(.caption2).foregroundStyle(.tertiary)
+            Text(right.originalName)
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Spacer()
+            Button("退出对比") { model.closeCompare() }
+                .keyboardShortcut(.escape, modifiers: [])
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .glass(cornerRadius: 0)
+    }
+
+    private var controlBar: some View {
+        HStack(spacing: 12) {
+            Button { resetTransform() } label: {
+                Label("重置", systemImage: "arrow.counterclockwise")
+            }
+            Button { zoom(-0.25) } label: { Label("缩小", systemImage: "minus") }
+            Text(String(format: "%.2fx", scale))
+                .monospacedDigit()
+                .frame(width: 56)
+            Button { zoom(0.25) } label: { Label("放大", systemImage: "plus") }
+            Button { zoomToFit() } label: {
+                Label("适应窗口", systemImage: "arrow.up.left.and.arrow.down.right")
+            }
+            Spacer()
+            Text("滚轮缩放 · 拖拽平移 · 两侧同步")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 16)
+        .glass(cornerRadius: 0)
+    }
+
+    private func zoom(_ delta: Double) {
+        scale = max(0.1, min(12, scale + delta))
+    }
+
+    private func resetTransform() {
+        scale = 1.0
+        offset = CGPoint(x: 0, y: 0)
+    }
+
+    private func zoomToFit() {
+        resetTransform()
     }
 }
 
-/// 单侧图像面板：拖拽平移、滚轮缩放（同步由父级共享状态）。
+/// 单侧图像面板：拖拽平移、滚轮缩放（缩放/平移状态与另一侧共享）。
 private struct CompareImagePane: View {
-    let record: ImageRecord
     @Binding var image: NSImage?
     @Binding var scale: Double
     @Binding var offset: CGPoint
     @Binding var dragging: Bool
     @Binding var start: CGPoint
     @Binding var origin: CGPoint
-    let isLeft: Bool
 
     var body: some View {
         ZStack {
             if let image {
                 Image(nsImage: image)
                     .resizable()
-                    .interpolation(.medium)
+                    .interpolation(.high)
                     .scaleEffect(scale)
                     .offset(x: offset.x, y: offset.y)
                     .clipped()
@@ -114,7 +140,6 @@ private struct CompareImagePane: View {
                     .foregroundStyle(.tertiary)
             }
         }
-        .background(Color.clear)
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 2)
@@ -134,55 +159,17 @@ private struct CompareImagePane: View {
         .gesture(
             MagnifyGesture()
                 .onChanged { value in
-                    let newScale = max(0.1, min(8, scale * value.magnification))
-                    scale = newScale
+                    scale = max(0.1, min(12, scale * value.magnification))
                 }
         )
+        .background(ScrollWheelCatcher { delta in
+            // delta > 0 表示向上滚（放大）
+            scale = max(0.1, min(12, scale * (1 + delta * 0.05)))
+        })
     }
 }
 
-private struct CompareControlBar: View {
-    @Binding var scale: Double
-    @Binding var offset: CGPoint
-    @Binding var isDragging: Bool
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Button(action: { resetTransform() }) {
-                Label("重置", systemImage: "arrow.counterclockwise.circle")
-            }
-            Button(action: { zoom(-0.2) }) { Label("缩小", systemImage: "minus") }
-            Text(String(format: "%.2fx", scale))
-                .monospacedDigit()
-                .frame(width: 60)
-            Button(action: { zoom(0.2) }) { Label("放大", systemImage: "plus") }
-            Button(action: { center() }) {
-                Label("居中", systemImage: "square.center.inset.fill")
-            }
-            Spacer()
-            Text("滚轮缩放 · 拖拽平移 · 同步显示")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 16)
-    }
-
-    private func zoom(_ delta: Double) {
-        scale = max(0.1, min(8, scale + delta))
-    }
-
-    private func resetTransform() {
-        scale = 1.0
-        offset = CGPoint(x: 0, y: 0)
-    }
-
-    private func center() {
-        offset = CGPoint(x: 0, y: 0)
-        scale = 1.0
-    }
-}
-
-/// 两侧指标与 EXIF 并排对比，并给出差异高亮提示。
+/// 两侧指标与 EXIF 并排对比。
 private struct CompareInfoPanel: View {
     let left: ImageRecord
     let right: ImageRecord
@@ -239,5 +226,30 @@ private struct CompareMetricColumn: View {
             Text(value).frame(width: 70, alignment: .leading)
         }
         .font(.caption)
+    }
+}
+
+/// 捕获面板上的滚轮事件用于缩放。
+/// SwiftUI 在 macOS 上没有 `onScrollWheel`，用一个透明 NSView 监听滚轮。
+private struct ScrollWheelCatcher: NSViewRepresentable {
+    let onScroll: (Double) -> Void
+
+    func makeNSView(context: Context) -> ScrollViewCatcherView {
+        let view = ScrollViewCatcherView()
+        view.onScroll = onScroll
+        return view
+    }
+
+    func updateNSView(_ nsView: ScrollViewCatcherView, context: Context) {
+        nsView.onScroll = onScroll
+    }
+
+    final class ScrollViewCatcherView: NSView {
+        var onScroll: ((Double) -> Void)?
+
+        override func scrollWheel(with event: NSEvent) {
+            // 纵向滚轮：向上为正
+            onScroll?(Double(event.scrollingDeltaY))
+        }
     }
 }
