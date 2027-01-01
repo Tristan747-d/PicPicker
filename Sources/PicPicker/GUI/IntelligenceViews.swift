@@ -76,6 +76,13 @@ struct ScoreCard: View {
     }
 
     private func tint(_ value: Double) -> Color {
+        ScoreTint.color(for: value)
+    }
+}
+
+/// 评分条配色阈值：全 App 共用，保证评分卡与对比视图颜色一致。
+enum ScoreTint {
+    static func color(for value: Double) -> Color {
         if value >= 75 { return .green }
         if value >= 50 { return .yellow }
         return .orange
