@@ -82,7 +82,10 @@ def _analyze_one(item: ImageItem, fa: FaceAnalyzer) -> dict[str, Any]:
         embedding = primary.get("embedding")
         crop = gray[int(y1):int(y2), int(x1):int(x2)]
         if crop.size > 0:
-            face_quality = float(cv2.Laplacian(crop, cv2.CV_64F).var())
+            # 归一化到 0…1，与 V8 Apple Vision 的 captureQuality 口径一致；
+            # 直接输出原始拉普拉斯方差（无界）会让评分公式爆量级。
+            raw = float(cv2.Laplacian(crop, cv2.CV_64F).var())
+            face_quality = float(np.log1p(max(0.0, raw)) / np.log1p(1400.0))
 
     phash = compute_phash(gray)
 
