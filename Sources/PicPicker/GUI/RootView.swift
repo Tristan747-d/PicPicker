@@ -298,7 +298,8 @@ struct ReviewView: View {
         .overlay {
             if let pair = model.comparePair {
                 CompareView(left: pair.0, right: pair.1)
-                    .transition(.opacity)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .center)))
+                    .animation(.easeOut(duration: 0.22), value: model.comparePair != nil)
             }
         }
         .onAppear(perform: installKeyboardMonitor)

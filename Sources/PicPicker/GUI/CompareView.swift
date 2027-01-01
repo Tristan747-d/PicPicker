@@ -20,45 +20,67 @@ struct CompareView: View {
     @State private var originOffset = CGPoint(x: 0, y: 0)
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                CompareImagePane(
-                    record: left,
-                    image: $leftImage,
-                    scale: $scale,
-                    offset: $offset,
-                    dragging: $isDragging,
-                    start: $dragStart,
-                    origin: $originOffset,
-                    isLeft: true
-                )
+        ZStack {
+            // 半透明遮罩：点它可关闭，避免突兀的全屏硬覆盖
+            Color.black.opacity(0.55)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture { model.closeCompare() }
+
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Label("选片对比", systemImage: "arrow.left.and.right")
+                        .font(.headline)
+                    Text("左：\(left.originalName)").font(.caption).foregroundStyle(.secondary)
+                    Text("右：\(right.originalName)").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("关闭") { model.closeCompare() }
+                        .keyboardShortcut(.escape, modifiers: [])
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.bar)
+
+                HStack(spacing: 0) {
+                    CompareImagePane(
+                        record: left,
+                        image: $leftImage,
+                        scale: $scale,
+                        offset: $offset,
+                        dragging: $isDragging,
+                        start: $dragStart,
+                        origin: $originOffset,
+                        isLeft: true
+                    )
+                    Divider()
+                    CompareImagePane(
+                        record: right,
+                        image: $rightImage,
+                        scale: $scale,
+                        offset: $offset,
+                        dragging: $isDragging,
+                        start: $dragStart,
+                        origin: $originOffset,
+                        isLeft: false
+                    )
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
                 Divider()
-                CompareImagePane(
-                    record: right,
-                    image: $rightImage,
+                CompareInfoPanel(left: left, right: right)
+                    .frame(height: 180)
+
+                Divider()
+                CompareControlBar(
                     scale: $scale,
                     offset: $offset,
-                    dragging: $isDragging,
-                    start: $dragStart,
-                    origin: $originOffset,
-                    isLeft: false
+                    isDragging: $isDragging
                 )
+                .frame(height: 44)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            Divider()
-            CompareInfoPanel(left: left, right: right)
-            .frame(height: 180)
-
-            Divider()
-            CompareControlBar(
-                scale: $scale,
-                offset: $offset,
-                isDragging: $isDragging
-            )
-            .frame(height: 44)
+            .padding(24)
         }
-        .frame(minWidth: 900, minHeight: 560)
         .task {
             leftImage = await ThumbnailStore.shared.preview(left.url, maxPixel: 2048)
             rightImage = await ThumbnailStore.shared.preview(right.url, maxPixel: 2048)
