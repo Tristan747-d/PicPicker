@@ -184,7 +184,6 @@ struct WelcomeView: View {
                 Text(AppVersion.displayName)
                     .font(.system(size: 30, weight: .semibold, design: .rounded))
 
-                Text("本地识别重复与连拍，挑出每组最佳照片，按组重命名并打 Finder 标签")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -224,10 +223,6 @@ struct WelcomeView: View {
                         }
                     }
                 }
-
-                Text("也可以把文件夹拖到这里")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
             }
             .padding(44)
             .frame(maxWidth: 620)
@@ -252,11 +247,6 @@ struct WelcomeView: View {
             } isTargeted: { isTargeted = $0 }
 
             Spacer()
-
-            Text("所有推理在本机完成，照片不会上传")
-                .font(.footnote)
-                .foregroundStyle(.tertiary)
-                .padding(.bottom, 24)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

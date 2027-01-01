@@ -35,21 +35,7 @@ struct ScoreCard: View {
                 }
             }
 
-            // V11 摄影专项质量：主体/眼睛清晰度、运动模糊、高光/暗部细节、色彩偏移。
-            if record.primaryFaceRect != nil || record.motionBlurScore > 0.01 {
-                Text("摄影专项")
-                    .font(.system(size: 11.5 * scale, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                    .padding(.top, 2)
-                VStack(spacing: 7 * scale) {
-                    metricRow("主体清晰度", value: record.subjectSharpness * 100, scale: scale)
-                    metricRow("眼睛清晰度", value: record.eyeSharpness * 100, scale: scale)
-                    metricRow("运动模糊", value: 100 - record.motionBlurScore * 100, scale: scale)
-                    metricRow("高光细节", value: record.highlightDetail * 100, scale: scale)
-                    metricRow("暗部细节", value: record.shadowDetail * 100, scale: scale)
-                    metricRow("色彩偏移", value: 100 - record.colorShift * 100, scale: scale)
-                }
-            }
+            // V12：摄影专项各项不再单独列出评分条，相关结论并入下方「问题与建议」文案。
 
         }
     }
