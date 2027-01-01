@@ -94,7 +94,10 @@ struct RootView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 5)
-                        .background(Capsule().fill(Color.green.opacity(canApply ? 1 : 0.38)))
+                        .background {
+                            Capsule().fill(Color.green.opacity(canApply ? 1 : 0.38))
+                        }
+                        .glass(cornerRadius: 999)
                 }
                 .buttonStyle(.plain)
                 .disabled(!canApply)
@@ -139,7 +142,7 @@ struct RootView: View {
                     .font(.callout)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(.regularMaterial, in: Capsule())
+                    .glass(cornerRadius: 999)
                     .padding(.bottom, 16)
                     .task {
                         try? await Task.sleep(nanoseconds: 3_500_000_000)
@@ -580,14 +583,7 @@ private struct AnalysisProgressCard: View {
         }
         .padding(28)
         .frame(maxWidth: 580)
-        .background {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(.regularMaterial)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                }
-        }
+        .glass(cornerRadius: 24)
         .shadow(color: .black.opacity(0.12), radius: 28, y: 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
@@ -679,7 +675,7 @@ struct StageBanner: View {
                 GroupStrip(group: group)
             }
         }
-        .background(.bar)
+        .glass(cornerRadius: 0)
     }
 
     private var title: String {

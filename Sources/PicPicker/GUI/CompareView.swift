@@ -39,7 +39,7 @@ struct CompareView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .background(.bar)
+                .glass(cornerRadius: 0)
 
                 HStack(spacing: 0) {
                     CompareImagePane(

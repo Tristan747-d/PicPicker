@@ -86,15 +86,13 @@ struct InspectorPanel: View {
                 }
                 .padding(14)
             } else {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(.regularMaterial)
-                    .blur(radius: 18)
+                GlassView(content: Color.clear, cornerRadius: 14)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .padding(14)
                     .accessibilityHidden(true)
             }
         }
-        .background(.regularMaterial)
+        .glass(cornerRadius: 0)
         .task(id: record?.url) {
             guard let url = record?.url else {
                 exif = nil
@@ -172,7 +170,9 @@ private struct ShoulderInfoCard: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(Color.black, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        // V12：黑色肩屏改为液态玻璃。玻璃本身是浅色半透明白字会看不清，
+        // 这里用深色 tint 让玻璃带夜色，白字仍然高对比可读。
+        .glass(cornerRadius: 14, tint: .black.opacity(0.55))
     }
 }
 

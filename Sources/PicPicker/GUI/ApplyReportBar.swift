@@ -27,7 +27,7 @@ struct ApplyReportBar: View {
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 10)
-            .background(.bar)
+            .glass(cornerRadius: 0)
         }
         .sheet(isPresented: $showFailures) {
             VStack(alignment: .leading, spacing: 0) {

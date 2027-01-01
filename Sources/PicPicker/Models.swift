@@ -6,7 +6,7 @@ import Vision
 /// 命令行直接运行时没有 bundle 版本，退回源码里的默认值。
 enum AppVersion {
     /// 与 `build_app.sh` 的 `VERSION` 保持一致；只影响未打包运行时的显示。
-    private static let fallback = "11.0"
+    private static let fallback = "12.0"
 
     static let displayName: String = {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String

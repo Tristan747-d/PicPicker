@@ -154,7 +154,7 @@ struct OverviewGrid: View {
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 9)
-            .background(.bar)
+            .glass(cornerRadius: 0)
             Divider()
 
             ScrollView {
@@ -183,7 +183,7 @@ struct OverviewGrid: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 8)
-                .background(.bar)
+                .glass(cornerRadius: 0)
             }
         }
         .onExitCommand { model.clearSelection() }
@@ -789,7 +789,7 @@ struct HoverActions: View {
         .buttonStyle(.borderedProminent)
         .controlSize(.small)
         .padding(6)
-        .background(.ultraThinMaterial, in: Capsule())
+        .glass(cornerRadius: 999)
     }
 }
 
