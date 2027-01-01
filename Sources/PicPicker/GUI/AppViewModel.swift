@@ -645,7 +645,6 @@ final class AppViewModel: ObservableObject {
 
     // MARK: - 偏好学习
 
-    var preferenceReady: Bool { PreferenceModel.shared.isTrained }
     var preferenceComparisonCount: Int { PreferenceModel.shared.comparisonCount }
 
     /// 从当前组（或全批）挑一对，进入二选一。
@@ -752,38 +751,6 @@ final class AppViewModel: ObservableObject {
 
     var recordsForSelectedIDs: [ImageRecord] {
         snapshot.records.filter { selectedRecordIDs.contains(ObjectIdentifier($0)) && !$0.isCompanion }
-    }
-
-    func selectRecord(_ record: ImageRecord, modifiers: NSEvent.ModifierFlags = []) {
-        let id = ObjectIdentifier(record)
-        if modifiers.contains(.shift), let lastID = lastSelectedRecordID,
-           let last = snapshot.records.first(where: { ObjectIdentifier($0) == lastID }),
-           let group = selectedGroup {
-            let ordered = group.sortedRecords
-            if let from = ordered.firstIndex(where: { $0 === last }),
-               let to = ordered.firstIndex(where: { $0 === record }) {
-                let range = min(from, to)...max(from, to)
-                selectedRecordIDs.formUnion(ordered[range].map(ObjectIdentifier.init))
-                return
-            }
-        }
-        if modifiers.contains(.command) {
-            if selectedRecordIDs.contains(id) {
-                selectedRecordIDs.remove(id)
-            } else {
-                selectedRecordIDs.insert(id)
-            }
-            lastSelectedRecordID = id
-            return
-        }
-        selectedRecordIDs = [id]
-        lastSelectedRecordID = id
-    }
-
-    func selectAllInGroup() {
-        guard let group = selectedGroup else { return }
-        selectedRecordIDs = Set(group.sortedRecords.filter { !$0.isCompanion }.map(ObjectIdentifier.init))
-        lastSelectedRecordID = group.sortedRecords.first.map(ObjectIdentifier.init)
     }
 
     func clearSelection() {
@@ -990,10 +957,6 @@ final class AppViewModel: ObservableObject {
         dissolvedRecordIDs.contains(ObjectIdentifier(record))
     }
 
-    func skip(group: PhotoGroup) {
-        model.skipGroup(group)
-        refresh()
-    }
 
     func resetManualSelections() {
         exclusionDissolveTasks.values.forEach { $0.cancel() }
@@ -1024,22 +987,6 @@ final class AppViewModel: ObservableObject {
         }.count
     }
 
-    var passedPhotoCount: Int {
-        var passed = Set(groups
-            .filter { $0.id != 0 }
-            .reduce(into: Set<ObjectIdentifier>()) { result, group in
-                guard !group.isReviewBatch else { return }
-                guard !group.winner.isUserExcluded else { return }
-                result.insert(ObjectIdentifier(group.winner))
-            })
-        snapshot.records
-            // 用户明确保留或手动设为最佳的照片，即使仍属于某个重复组，也必须计入“通过”。
-            .filter {
-                !$0.isCompanion && ($0.isUserKept || $0.isUserWinner) && !$0.isUserExcluded
-            }
-            .forEach { passed.insert(ObjectIdentifier($0)) }
-        return passed.count
-    }
 
     /// 清理范围严格限定为未手动保留的红/黄标和重复组内非最佳照片。
     /// 无重复且未标记的单张照片不参与删除。
@@ -1103,18 +1050,11 @@ final class AppViewModel: ObservableObject {
 
     // MARK: - 系统操作
 
-    func revealInFinder(_ record: ImageRecord) {
-        NSWorkspace.shared.activateFileViewerSelecting([record.url])
-    }
 
     func open(_ record: ImageRecord) {
         NSWorkspace.shared.open(record.url)
     }
 
-    func revealFolder() {
-        guard let folder = snapshot.folder ?? folder else { return }
-        NSWorkspace.shared.open(folder)
-    }
 
     private func defaultFolder() -> URL {
         let pictures = FileManager.default.homeDirectoryForCurrentUser

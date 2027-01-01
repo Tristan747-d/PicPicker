@@ -34,12 +34,6 @@ struct NormalizedRect: Codable, Equatable, Sendable {
         )
     }
 
-    var verticalPosition: SubjectPosition {
-        if centerY < 0.38 { return .lower }
-        if centerY > 0.62 { return .upper }
-        return .center
-    }
-
     /// 主体到最近画面边缘的距离，0…1。
     var edgeMargin: Double {
         min(min(x, 1 - (x + width)), min(y, 1 - (y + height)))

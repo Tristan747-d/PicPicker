@@ -324,10 +324,8 @@ final class AppModel: @unchecked Sendable {
                 }
                 // V11：ArcFace 跨照片人物身份。有嵌入的记录用嵌入聚类覆盖
                 // personID；无嵌入的记录保留 PeopleGrouper 结果。
-                var identityOutcome: IdentityClusterer.Outcome?
                 if pickable.contains(where: { $0.faceEmbedding != nil }) {
                     let (byPerson, outcome) = IdentityClusterer.cluster(records: pickable)
-                    identityOutcome = outcome
                     self.mutate {
                         self.personPhotoCounts = outcome.photoCountByPerson
                     }
@@ -338,7 +336,7 @@ final class AppModel: @unchecked Sendable {
                     }
                 }
                 let index = SimilarityIndex(records: pickable, profile: groupingProfile)
-                var grouped = index.groups(threshold: self.currentThreshold)
+                let grouped = index.groups(threshold: self.currentThreshold)
                 if let dumpPath = self.dumpPairsPath {
                     let rows = index.calibrationRows(threshold: self.currentThreshold, root: folder)
                     let header = "root\tdist\thash\tgap\tluma\tedge\tcolor\tlocal\tgrouped\ta\tb\tburst"

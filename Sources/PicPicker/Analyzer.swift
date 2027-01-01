@@ -875,12 +875,6 @@ enum ImageAnalyzer {
         return abs(area) / 2
     }
 
-    private static func rotationDeviation(_ angle: Double) -> Double {
-        var value = angle.truncatingRemainder(dividingBy: 90)
-        if value > 45 { value -= 90 }
-        if value < -45 { value += 90 }
-        return value
-    }
 
     private static func normalizeSharpness(_ raw: Double) -> Double {
         clamp(log1p(max(0, raw)) / log1p(1400))

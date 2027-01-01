@@ -328,22 +328,7 @@ final class AnalysisCacheStore {
     }
 
     /// 被改名的照片：路径变了但大小与修改时间唯一，仍可复用分析结果。
-    func fallbackLookup(
-        for url: URL,
-        entries: [String: CachedImageAnalysis],
-        used: Set<String>
-    ) -> CachedImageAnalysis? {
-        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-        guard let size = values?.fileSize.map(Int64.init),
-              let modified = values?.contentModificationDate?.timeIntervalSince1970 else { return nil }
-        let matches = entries.filter { key, entry in
-            !used.contains(key)
-                && entry.size == size
-                && abs(entry.modified - modified) < 0.001
-        }
-        guard matches.count == 1 else { return nil }
-        return matches.values.first
-    }
+
 
     func save(folder: URL, records: [ImageRecord], force: Bool = false) {
         let now = Date()

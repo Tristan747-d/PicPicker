@@ -1,16 +1,5 @@
 import SwiftUI
 
-/// V12：液态玻璃（Liquid Glass）统一封装。
-///
-/// macOS 26+ 使用系统 `.glassEffect()`；旧系统（macOS 15/25）回退到
-/// 现有材质（`.controlBackgroundColor`），保证界面在所有目标版本可用。
-enum LiquidGlass {
-    /// 是否运行在支持液态玻璃的系统。
-    static var supported: Bool {
-        if #available(macOS 26.0, *) { return true }
-        return false
-    }
-}
 
 /// 便捷封装：将视图变为液态玻璃浮层（圆角矩形）。
 struct GlassView<Content: View>: View {

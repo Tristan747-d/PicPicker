@@ -336,84 +336,8 @@ private struct AdaptiveReviewGrid: View {
     }
 
     @ViewBuilder
-    private func tile(_ index: Int, width: CGFloat, height: CGFloat) -> some View {
-        if records.indices.contains(index) {
-            ReviewTile(record: records[index], group: group, tileWidth: width, maxImageHeight: height)
-                .frame(width: width)
-        }
-    }
 
-    private var smallGroupLayout: some View {
-        let count = records.count
-        let rows = count <= 2 ? 1 : 2
-        let columns = count == 1 ? 1 : (count == 3 ? 2 : (count == 4 ? 2 : (count == 5 ? 3 : 2)))
-        let cellWidth = width(for: columns)
-        let cellHeight = imageHeight(rows: rows)
 
-        return VStack(spacing: 20) {
-            if count == 3 {
-                HStack { Spacer(minLength: 0); tile(0, width: cellWidth, height: cellHeight); Spacer(minLength: 0) }
-                HStack(spacing: gap) {
-                    tile(1, width: cellWidth, height: cellHeight)
-                    tile(2, width: cellWidth, height: cellHeight)
-                }
-            } else if count == 5 {
-                HStack(spacing: gap) {
-                    Spacer(minLength: 0)
-                    tile(0, width: cellWidth, height: cellHeight)
-                    tile(1, width: cellWidth, height: cellHeight)
-                    Spacer(minLength: 0)
-                }
-                HStack(spacing: gap) {
-                    tile(2, width: cellWidth, height: cellHeight)
-                    tile(3, width: cellWidth, height: cellHeight)
-                    tile(4, width: cellWidth, height: cellHeight)
-                }
-            } else {
-                let visibleColumns = count == 1 ? 1 : 2
-                let actualWidth = width(for: visibleColumns)
-                LazyVGrid(columns: Array(repeating: GridItem(.fixed(actualWidth), spacing: gap), count: visibleColumns), spacing: 20) {
-                    ForEach(records, id: \.originalName) { record in
-                        ReviewTile(record: record, group: group, tileWidth: actualWidth, maxImageHeight: cellHeight)
-                            .frame(width: actualWidth)
-                    }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(22)
-    }
-
-    private var twoRowLayout: some View {
-        let totalColumns = (records.count + 1) / 2
-        let visibleColumns = max(2, min(4, Int((contentWidth + gap) / (300 + gap))))
-        let cellWidth = width(for: min(totalColumns, visibleColumns))
-        let cellHeight = imageHeight(rows: 2)
-        let rowSlotHeight = cellHeight + 50
-
-        return GeometryReader { viewport in
-            ScrollView(.horizontal) {
-                LazyHStack(alignment: .top, spacing: gap) {
-                    ForEach(0..<totalColumns, id: \.self) { column in
-                        VStack(spacing: 20) {
-                            tile(column * 2, width: cellWidth, height: cellHeight)
-                                .frame(height: rowSlotHeight)
-                            if column * 2 + 1 < records.count {
-                                tile(column * 2 + 1, width: cellWidth, height: cellHeight)
-                                    .frame(height: rowSlotHeight)
-                            } else {
-                                Color.clear.frame(width: cellWidth, height: rowSlotHeight)
-                            }
-                        }
-                        .frame(width: cellWidth)
-                    }
-                }
-                .padding(22)
-            }
-            .frame(height: viewport.size.height, alignment: .top)
-        }
-        .scrollIndicators(.visible)
-    }
 
     var body: some View {
         let layout = frozenLayout ?? FrozenGridLayout(groupID: group.id, layout: GridLayout.make(group: group, size: availableSize))
@@ -497,7 +421,6 @@ private struct FrozenGridLayout {
     var columnWidth: CGFloat { layout.tileWidth }
     var captionHeight: CGFloat { 58 }
     var imageAreaHeight: CGFloat { layout.cellHeight }
-    var imageAreaWidth: CGFloat { layout.tileWidth }
     var horizontalInset: CGFloat { layout.horizontalInset }
     var totalHeight: CGFloat { layout.totalHeight }
     var topInset: CGFloat { layout.topInset }

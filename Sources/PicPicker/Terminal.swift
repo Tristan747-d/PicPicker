@@ -76,9 +76,7 @@ let isInteractive = isatty(STDOUT_FILENO) == 1
 let isInputTTY = isatty(STDIN_FILENO) == 1
 
 enum Terminal {
-    static var isPiped: Bool {
-        !isInteractive
-    }
+
 
     static var width: Int {
         var size = winsize()
@@ -134,20 +132,11 @@ enum Terminal {
         }
     }
 
-    static func beginFrames() {
-        guard isInteractive else { return }
-        write(Ansi.hideCursor)
-    }
 
-    static func endFrames() {
-        guard isInteractive else { return }
-        write(Ansi.showCursor)
-    }
 
-    static func refreshSize() {
-        _ = Terminal.width
-        _ = Terminal.height
-    }
+
+
+
 }
 
 final class RawTerminal {

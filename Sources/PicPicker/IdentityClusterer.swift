@@ -8,11 +8,7 @@ import Foundation
 ///
 /// 只在后端可用、且照片带嵌入时生效；无嵌入的记录保留原有人像分组结果。
 enum IdentityClusterer {
-    struct Identity: Identifiable {
-        let id: Int
-        /// 该身份的代表嵌入（与成员的均值），用于统计与确认。
-        var embedding: [Float]
-    }
+
 
     struct Outcome {
         /// personID → 该身份在整批里的照片数。

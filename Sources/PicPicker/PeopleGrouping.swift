@@ -51,10 +51,6 @@ final class PeopleGrouper {
         var entries: [String: Entry] = [:]
     }
 
-    enum Availability {
-        case ready
-        case unsupported(String)
-    }
 
     /// 低于这个比例的脸框视为误检（窗口、海报、花纹）。
     static let minimumPersonRatio = 0.25
@@ -64,10 +60,6 @@ final class PeopleGrouper {
     static let clusterSizeTolerance = 0.35
     static let clusterAngleTolerance = 20.0
 
-    static var availability: Availability {
-        if #available(macOS 15.0, *) { return .ready }
-        return .unsupported("人像分组需要 macOS 15 或更新版本（图片照样选片）")
-    }
 
     private let home: URL
 

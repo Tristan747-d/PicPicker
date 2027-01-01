@@ -1,46 +1,6 @@
 import AppKit
 import Foundation
 
-final class ProgressBar: @unchecked Sendable {
-    private let lock = NSLock()
-    private var lastRendered = 0.0
-    private var lastWidth = 0
-    private var total: Int
-
-    init(total: Int) {
-        self.total = total
-    }
-
-    func update(completed: Int, name: String) {
-        guard !Terminal.isPiped else { return }
-        let now = Date().timeIntervalSinceReferenceDate
-        let fraction = total > 0 ? Double(completed) / Double(total) : 0
-        lock.lock()
-        let shouldRender = now - lastRendered > 0.08 || completed == total
-        guard shouldRender else {
-            lock.unlock()
-            return
-        }
-        lastRendered = now
-        lock.unlock()
-
-        let width = max(20, min(80, Terminal.width - 46))
-        let filled = Int(clamp(fraction) * Double(width))
-        let bar = String(repeating: "█", count: filled)
-            + String(repeating: "░", count: max(0, width - filled))
-        let percent = String(format: "%3d%%", Int(fraction * 100))
-        let counter = total > 0 ? "\(completed)/\(total)" : ""
-        let visibleName = DisplayWidth.truncate(name, to: max(8, Terminal.width - width - 30))
-
-        let line = "\r\(Ansi.green)\(bar)\(Ansi.reset) \(percent) \(Ansi.dim)\(counter)\(Ansi.reset) \(visibleName)"
-        lastWidth = DisplayWidth.string(line)
-        Terminal.write(line + "\u{1B}[K")
-    }
-
-    func finish() {
-        Terminal.write("\n")
-    }
-}
 
 struct PreviewResult: Codable {
     let folder: String

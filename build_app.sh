@@ -54,7 +54,7 @@ PY
 fi
 mkdir -p "$BACKEND_SRC"
 cp backend/face.py backend/photo.py backend/server.py "$BACKEND_SRC/"
-cp backend/bench.py "$BACKEND_SRC/" 2>/dev/null || true
+cp backend/bench.py backend/consistency_test.py "$BACKEND_SRC/" 2>/dev/null || true
 
 echo "==> 写入 Info.plist"
 cat > "$CONTENTS/Info.plist" <<PLIST

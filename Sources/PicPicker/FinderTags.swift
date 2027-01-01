@@ -91,12 +91,6 @@ enum FinderTags {
         return true
     }
 
-    static func removeRed(from url: URL) throws {
-        let tags = read(from: url).filter { tag in
-            tag.split(separator: "\n", maxSplits: 1).first.map(String.init) != "Red"
-        }
-        try write(tags, to: url)
-    }
 
     @discardableResult
     static func addYellow(to url: URL) throws -> Bool {
