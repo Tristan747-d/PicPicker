@@ -260,7 +260,7 @@ final class AnalysisCacheStore {
     static let shared = AnalysisCacheStore()
 
     /// 判定逻辑变化时必须递增；否则旧缓存会绕过新规则。
-    static let schemaVersion = 4
+    static let schemaVersion = 5
 
     private struct Payload: Codable {
         var version = AnalysisCacheStore.schemaVersion
