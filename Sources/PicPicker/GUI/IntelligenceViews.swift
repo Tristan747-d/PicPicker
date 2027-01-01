@@ -23,10 +23,6 @@ struct ScoreCard: View {
                 Spacer(minLength: 0)
             }
 
-            // V12：算法关注区域改为直接画在审阅页的照片上（悬停即显示），此处不再重复。
-            Text("悬停照片可看到算法关注区域：绿框主体 / 黄框建议裁切")
-                .font(.system(size: 10.5 * scale))
-                .foregroundStyle(.tertiary)
 
             // 单列对齐：名称、进度条、分数各自成列，扫读时不会左右跳。
             VStack(spacing: 7 * scale) {

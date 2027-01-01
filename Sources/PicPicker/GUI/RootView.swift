@@ -79,14 +79,6 @@ struct RootView: View {
                 }
 
                 Button {
-                    model.preview()
-                } label: {
-                    Label("试运行", systemImage: "doc.text.magnifyingglass")
-                }
-                .disabled(model.snapshot.stage != .reviewing || model.isTrashing)
-                .help("只生成计划，不修改任何文件")
-
-                Button {
                     model.showApplyConfirmation = true
                 } label: {
                     Label("Approval", systemImage: "checkmark")

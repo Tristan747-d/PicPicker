@@ -1012,16 +1012,6 @@ final class AppViewModel: ObservableObject {
 
     // MARK: - 执行
 
-    func preview() {
-        model.beginApply(preview: true)
-        refresh()
-    }
-
-    func apply() {
-        model.beginApply(preview: false)
-        refresh()
-    }
-
     var unapprovedPhotoCount: Int {
         let candidateIDs = Set(deletionCandidates.map(ObjectIdentifier.init))
         // 配对 JPG 会跟着 RAW 一起移入废纸篓，确认框里的数量必须把它们算进去，

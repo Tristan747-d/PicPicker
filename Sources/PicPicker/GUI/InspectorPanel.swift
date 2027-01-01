@@ -12,9 +12,6 @@ struct InspectorPanel: View {
     }
 
     private var isHovering: Bool { model.hoveredRecord != nil }
-    private var isLocked: Bool {
-        model.hoveredRecord == nil && (model.inspectedRecord ?? model.keyboardTargetRecord) != nil
-    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -23,10 +20,6 @@ struct InspectorPanel: View {
                     .foregroundStyle(.secondary)
                 if isHovering {
                     Text("悬停照片信息")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                } else if isLocked {
-                    Text("已锁定 · 可移入侧栏操作")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
