@@ -4,6 +4,8 @@ final class AppModel: @unchecked Sendable {
     struct Snapshot {
         var stage: Stage
         var folder: URL?
+        /// 项目名（创建页填写）；在审阅页标题显示。
+        var projectName: String?
         var threshold: Double
         var total: Int
         var completed: Int
@@ -34,6 +36,7 @@ final class AppModel: @unchecked Sendable {
     private let lock = NSLock()
     private var stage: Stage = .menu
     private var folder: URL?
+    private var projectName: String?
     private var threshold: Double
     private var total = 0
     private var completed = 0
@@ -108,6 +111,7 @@ final class AppModel: @unchecked Sendable {
         return Snapshot(
             stage: stage,
             folder: folder,
+            projectName: projectName,
             threshold: threshold,
             total: total,
             completed: completed,
@@ -165,9 +169,10 @@ final class AppModel: @unchecked Sendable {
         return support.appendingPathComponent("\(key).json")
     }
 
-    func start(folder: URL) {
+    func start(folder: URL, projectName: String? = nil) {
         BackendClient.resetFallbackFlag()
         setFolder(folder)
+        if let projectName { self.projectName = projectName }
         beginBackgroundActivity()
         let generation: Int = mutateReturning {
             self.runGeneration += 1
@@ -388,6 +393,7 @@ final class AppModel: @unchecked Sendable {
                 self.endBackgroundActivity()
                 ProjectStore.update(
                     folder: folder,
+                    projectName: self.projectName,
                     records: ordered + companions,
                     groups: grouped,
                     stage: "reviewing",

@@ -56,6 +56,13 @@ mkdir -p "$BACKEND_SRC"
 cp backend/face.py backend/photo.py backend/server.py "$BACKEND_SRC/"
 cp backend/bench.py backend/consistency_test.py "$BACKEND_SRC/" 2>/dev/null || true
 
+echo "==> 打包启动音效"
+if [ -f startup.m4a ]; then
+  cp startup.m4a "$RESOURCES/startup.m4a"
+else
+  echo "    未找到 startup.m4a，跳过启动音效"
+fi
+
 echo "==> 写入 Info.plist"
 cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

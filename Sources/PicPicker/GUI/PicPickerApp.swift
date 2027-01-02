@@ -81,6 +81,8 @@ struct PicPickerApp: App {
 /// 入口由 `main.swift` 判断：Finder 双击或 `--gui` 时进入这里。
 enum PicPickerGUI {
     static func launch() -> Never {
+        // 启动时播放启动音效；音效缺失或失败静默跳过。
+        StartupSound.play()
         PicPickerApp.main()
         exit(0)
     }

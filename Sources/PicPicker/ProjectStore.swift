@@ -370,21 +370,23 @@ final class AnalysisCacheStore {
 
 struct ProjectManifest: Codable, Sendable {
     var version = 1
-    var folder: String
-    var createdAt: Date
-    var lastScanAt: Date
-    var scanCount: Int
-    var analyzedCount: Int
-    var groupCount: Int
+    /// 项目名（创建页填写）；空时回退到文件夹名。
+    var name: String?
+    var folder: String = ""
+    var createdAt: Date = Date()
+    var lastScanAt: Date = Date()
+    var scanCount: Int = 0
+    var analyzedCount: Int = 0
+    var groupCount: Int = 0
     /// V11 任务元信息：模型/后端版本、分析耗时、审阅进度。
     var backendVersion: String?
     var analysisSeconds: Double?
     var reviewedCount: Int?
     var totalPhotos: Int?
-    var formatCounts: [String: Int]
-    var cameraCounts: [String: Int]
-    var lensCounts: [String: Int]
-    var stage: String
+    var formatCounts: [String: Int] = [:]
+    var cameraCounts: [String: Int] = [:]
+    var lensCounts: [String: Int] = [:]
+    var stage: String = ""
 }
 
 enum ProjectStore {
@@ -419,6 +421,7 @@ enum ProjectStore {
 
     static func update(
         folder: URL,
+        projectName: String? = nil,
         records: [ImageRecord],
         groups: [PhotoGroup],
         stage: String,
@@ -442,24 +445,35 @@ enum ProjectStore {
                 lenses[lens, default: 0] += 1
             }
         }
-        let manifest = ProjectManifest(
-            folder: folder.standardizedFileURL.path,
-            createdAt: existing?.createdAt ?? Date(),
-            lastScanAt: Date(),
-            scanCount: (existing?.scanCount ?? 0) + 1,
-            analyzedCount: records.filter { $0.isAnalyzed && !$0.isCompanion }.count,
-            groupCount: groups.filter { $0.id != 0 && !$0.isReviewBatch }.count,
-            backendVersion: backendVersion ?? existing?.backendVersion,
-            analysisSeconds: analysisSeconds ?? existing?.analysisSeconds,
-            reviewedCount: records.filter {
-                $0.isUserExcluded || $0.isUserKept || $0.isUserWinner || $0.rating > 0
-            }.count,
-            totalPhotos: totalPhotos ?? existing?.totalPhotos,
-            formatCounts: formats,
-            cameraCounts: cameras,
-            lensCounts: lenses,
-            stage: stage
-        )
+        // 逐项拆成局部变量：整个初始化器一次写太长会让类型检查超时。
+        let resolvedName: String = {
+            if let projectName, !projectName.isEmpty { return projectName }
+            if let existingName = existing?.name, !existingName.isEmpty { return existingName }
+            return folder.lastPathComponent
+        }()
+        let analyzedCount = records.filter { $0.isAnalyzed && !$0.isCompanion }.count
+        let groupCount = groups.filter { $0.id != 0 && !$0.isReviewBatch }.count
+        let reviewedCount = records.filter {
+            $0.isUserExcluded || $0.isUserKept || $0.isUserWinner || $0.rating > 0
+        }.count
+        let scanCount = (existing?.scanCount ?? 0) + 1
+        // 逐字段赋值而不是一次性初始化：参数一多，Swift 类型检查会超时。
+        var manifest = ProjectManifest()
+        manifest.folder = folder.standardizedFileURL.path
+        manifest.name = resolvedName
+        manifest.createdAt = existing?.createdAt ?? Date()
+        manifest.lastScanAt = Date()
+        manifest.scanCount = scanCount
+        manifest.analyzedCount = analyzedCount
+        manifest.groupCount = groupCount
+        manifest.backendVersion = backendVersion ?? existing?.backendVersion
+        manifest.analysisSeconds = analysisSeconds ?? existing?.analysisSeconds
+        manifest.reviewedCount = reviewedCount
+        manifest.totalPhotos = totalPhotos ?? existing?.totalPhotos
+        manifest.formatCounts = formats
+        manifest.cameraCounts = cameras
+        manifest.lensCounts = lenses
+        manifest.stage = stage
         let url = ProjectPaths.projectURL(for: folder)
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)

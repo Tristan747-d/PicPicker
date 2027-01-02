@@ -358,7 +358,7 @@ final class AppViewModel: ObservableObject {
         model.cancel()
     }
 
-    func open(folder url: URL) {
+    func open(folder url: URL, projectName: String? = nil) {
         preloadTask?.cancel()
         preloadTask = nil
         exclusionDissolveTasks.values.forEach { $0.cancel() }
@@ -384,7 +384,7 @@ final class AppViewModel: ObservableObject {
         Preprocess.blurRelativeCutoff = configuration.blurRatio
         Preprocess.eyeClosedRatio = configuration.eyeRatio
         statusMessage = nil
-        model.start(folder: url)
+        model.start(folder: url, projectName: projectName)
     }
 
     // MARK: - 可恢复的审阅状态
@@ -1056,7 +1056,7 @@ final class AppViewModel: ObservableObject {
     }
 
 
-    private func defaultFolder() -> URL {
+    func defaultFolder() -> URL {
         let pictures = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Pictures", isDirectory: true)
         return FileManager.default.fileExists(atPath: pictures.path)

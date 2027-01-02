@@ -8,7 +8,7 @@ struct RootView: View {
     var body: some View {
         Group {
             if model.folder == nil, model.snapshot.stage == .menu {
-                WelcomeView()
+                ProjectCreateView()
             } else {
                 ReviewView()
             }
@@ -157,90 +157,6 @@ struct RootView: View {
 
     private var trashSummary: String {
         "将把未手动保留的红/黄标照片，以及重复组内非最佳照片移入 macOS 废纸篓。无重复且未标记的照片会保留。此操作不写入 Finder 标签，也不执行重命名。"
-    }
-}
-
-struct WelcomeView: View {
-    @EnvironmentObject private var model: AppViewModel
-    @State private var isTargeted = false
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Spacer()
-
-            VStack(spacing: 18) {
-                Image(systemName: "photo.stack")
-                    .font(.system(size: 54, weight: .light))
-                    .foregroundStyle(.tint)
-
-                Text(AppVersion.displayName)
-                    .font(.system(size: 30, weight: .semibold, design: .rounded))
-
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-
-                Button {
-                    model.chooseFolder()
-                } label: {
-                    Label("选择照片文件夹", systemImage: "folder")
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .keyboardShortcut(.defaultAction)
-
-                if !model.recentProjects.isEmpty {
-                    VStack(spacing: 4) {
-                        Text("最近项目")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        ForEach(model.recentProjects, id: \.folder) { project in
-                            Button {
-                                model.open(folder: URL(fileURLWithPath: project.folder, isDirectory: true))
-                            } label: {
-                                HStack {
-                                    Image(systemName: "clock.arrow.circlepath")
-                                    Text(URL(fileURLWithPath: project.folder).lastPathComponent)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text("\(project.analyzedCount) 张")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                                .frame(width: 280)
-                            }
-                            .buttonStyle(.link)
-                        }
-                    }
-                }
-            }
-            .padding(44)
-            .frame(maxWidth: 620)
-            .background(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .strokeBorder(
-                                isTargeted ? Color.accentColor : Color.clear,
-                                style: StrokeStyle(lineWidth: 2, dash: [7, 5])
-                            )
-                    )
-            )
-            .dropDestination(for: URL.self) { urls, _ in
-                guard let url = urls.first else { return false }
-                var isDirectory: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
-                      isDirectory.boolValue else { return false }
-                model.open(folder: url)
-                return true
-            } isTargeted: { isTargeted = $0 }
-
-            Spacer()
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
